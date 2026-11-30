@@ -28,7 +28,18 @@ from config.settings import WORKSPACE_DIR
 
 BOOK_RAG_DB_PATH: Path = WORKSPACE_DIR / "book_rag.sqlite"
 EMBED_MODEL_ID: str = os.getenv("RAG_EMBED_MODEL", "intfloat/multilingual-e5-small").strip()
+RERANK_MODEL_ID: str = os.getenv("RAG_RERANK_MODEL", "BAAI/bge-reranker-v2-m3").strip()
+USE_CROSS_ENCODER_RERANK: bool = os.getenv("RAG_USE_RERANKER", "false").strip().lower() == "true"
+
+# Ngưỡng hiệu chỉnh RAG (có thể tinh chỉnh qua biến môi trường sau khi gán nhãn 50-100 câu)
+RAG_HYBRID_DENSE_W: float = float(os.getenv("RAG_HYBRID_DENSE_W", "0.62"))
+RAG_HYBRID_LEX_W: float = float(os.getenv("RAG_HYBRID_LEX_W", "0.38"))
+GROUNDEDNESS_SEM_FLOOR: float = float(os.getenv("GROUNDEDNESS_SEM_FLOOR", "0.71"))
+GROUNDEDNESS_SEM_SPAN: float = float(os.getenv("GROUNDEDNESS_SEM_SPAN", "0.17"))
+GROUNDEDNESS_WEAK_THRESHOLD: float = float(os.getenv("GROUNDEDNESS_WEAK_THRESHOLD", "0.50"))
+
 _EMBED_CACHE: Dict[str, Any] = {}
+_RERANKER_CACHE: Dict[str, Any] = {}
 
 _SECTION_RE = re.compile(
     r"^(?:"
@@ -643,7 +654,7 @@ def retrieve_chunks(
         if cid in dense_raw:
             d_raw = dense_raw[cid]
             d_norm = (d_raw - min_d) / span_d
-            hybrid = 0.62 * d_norm + 0.38 * lex_s
+            hybrid = RAG_HYBRID_DENSE_W * d_norm + RAG_HYBRID_LEX_W * lex_s
             s_rag = round(min(1.0, max(0.0, 0.72 * d_raw + 0.28 * lex_s)), 4)
         else:
             d_raw = 0.0
@@ -656,15 +667,80 @@ def retrieve_chunks(
         scored_rows.append((hybrid, c))
 
     scored_rows.sort(key=lambda x: x[0], reverse=True)
-    results = [row for _, row in scored_rows[:top_k]]
+    top_pool = [row for _, row in scored_rows[: max(top_k, top_k * 3)]]
+    if USE_CROSS_ENCODER_RERANK and len(top_pool) > 1:
+        top_pool = _rerank_chunks_cross_encoder(query, top_pool, top_k=top_k)
+    results = top_pool[:top_k]
     context = format_chunks_for_prompt(book_title, results)
     return context, results
+
+
+def _rerank_chunks_cross_encoder(query: str, candidates: List[Dict[str, Any]], top_k: int = 2) -> List[Dict[str, Any]]:
+    """Tùy chọn Cross-Encoder rerank cho top-k khi sách dài (an toàn fallback nếu chưa cài hoặc offline)."""
+    try:
+        from sentence_transformers import CrossEncoder
+        model = _RERANKER_CACHE.get(RERANK_MODEL_ID)
+        if model is None:
+            model = CrossEncoder(RERANK_MODEL_ID, local_files_only=True)
+            _RERANKER_CACHE[RERANK_MODEL_ID] = model
+        pairs = [(query, f"{c.get('section_title', '')}. {str(c.get('content', ''))[:1200]}") for c in candidates]
+        scores = model.predict(pairs)
+        ranked = sorted(zip(scores, candidates), key=lambda x: float(x[0]), reverse=True)
+        out = []
+        for sc, row in ranked[:top_k]:
+            row["rerank_score"] = round(float(sc), 4)
+            out.append(row)
+        return out
+    except Exception:
+        return candidates[:top_k]
+
+
+def verify_deterministic_facts(narration_vn: str, source_text: str) -> Dict[str, Any]:
+    """
+    Kiểm tra xác định (0-token): trích số liệu, năm, phần trăm và tên riêng viết hoa giữa câu
+    trong `narration_vn` để đối chiếu xem có xuất hiện trong `source_text` không (bắt lỗi LLM bịa số liệu).
+    """
+    if not narration_vn or not source_text:
+        return {"fact_score": 1.0, "missing_numbers": [], "missing_entities": []}
+
+    src_low = source_text.lower()
+    src_nums = set(re.findall(r"\d+(?:[.,]\d+)?", src_low))
+
+    # 1. Kiểm tra số liệu / năm / % (>= 2 chữ số hoặc thập phân, tránh đếm số 1 chữ số chung chung)
+    narr_nums = [n for n in re.findall(r"\d+(?:[.,]\d+)?", narration_vn) if len(n.replace(".", "").replace(",", "")) >= 2]
+    missing_nums = [n for n in narr_nums if n not in src_nums and n.replace(".", "") not in src_nums]
+
+    # 2. Kiểm tra tên riêng (chỉ xét cụm viết hoa KHÔNG đứng đầu câu)
+    # Tách theo câu rồi bỏ từ đầu tiên của mỗi câu
+    entities: List[str] = []
+    for sent in re.split(r"[.?!]\s+", narration_vn.strip()):
+        words = sent.split()
+        if len(words) <= 1:
+            continue
+        tail = " ".join(words[1:])
+        for m in re.findall(r"\b[A-ZÀÁÂÃÈÉÊÌÍÒÓÔÕÙÚĂĐĨŨƠƯẠẢẤẦẨẪẬẮẰẲẴẶẸẺẼẾỀỂỄỆỈỊỌỎỐỒỔỖỘỚỜỞỠỢỤỦỨỪỬỮỰỲỴỶỸ][a-zàáâãèéêìíòóôõùúăđĩũơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ0-9]{2,}(?:\s+[A-ZÀÁÂÃÈÉÊÌÍÒÓÔÕÙÚĂĐĨŨƠƯẠẢẤẦẨẪẬẮẰẲẴẶẸẺẼẾỀỂỄỆỈỊỌỎỐỒỔỖỘỚỜỞỠỢỤỦỨỪỬỮỰỲỴỶỸ][a-zàáâãèéêìíòóôõùúăđĩũơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ0-9]{1,})*", tail):
+            if m.lower() not in ("việt nam", "trái đất", "thế giới", "nhân loại"):
+                entities.append(m)
+
+    missing_ents = [ent for ent in dict.fromkeys(entities) if ent.lower() not in src_low]
+
+    total_checks = len(narr_nums) + len(entities)
+    if total_checks == 0:
+        return {"fact_score": 1.0, "missing_numbers": [], "missing_entities": []}
+
+    miss_count = len(missing_nums) + len(missing_ents)
+    fact_score = round(max(0.0, 1.0 - (miss_count / float(total_checks))), 4)
+    return {
+        "fact_score": fact_score,
+        "missing_numbers": missing_nums,
+        "missing_entities": missing_ents,
+    }
 
 
 def compute_groundedness_local(scenes: List[Dict[str, Any]], source_text: str) -> Tuple[float, List[int]]:
     """
     Chấm độ bám sát đoạn sách (Groundedness) hoàn toàn LOCAL (0 token API):
-    So sánh từng câu `narration_vn` với các cửa sổ câu trong `source_text` bằng Vector Cosine + Khớp từ nội dung.
+    Kết hợp Vector Cosine + Token Overlap + Kiểm tra xác định số liệu/tên riêng (`verify_deterministic_facts`).
     Trả về `(groundedness_score [0..1], danh_sách_cảnh_yếu)`.
     """
     if not scenes or not source_text or not source_text.strip():
@@ -689,14 +765,22 @@ def compute_groundedness_local(scenes: List[Dict[str, Any]], source_text: str) -
     for idx, narr in enumerate(narrations):
         tokens = [t for t in _query_tokens(narr) if len(t) >= 3]
         overlap = (sum(1 for t in set(tokens) if t in full_low) / max(1, len(set(tokens)))) if tokens else 0.5
+        fact_res = verify_deterministic_facts(narr, source_text)
+        fact_s = float(fact_res["fact_score"])
+
         if sim_matrix is not None:
             raw_sem = float(sim_matrix[idx].max())
-            sem_norm = min(1.0, max(0.0, (raw_sem - 0.71) / 0.17))
-            sc = 0.72 * sem_norm + 0.28 * overlap
+            sem_norm = min(1.0, max(0.0, (raw_sem - GROUNDEDNESS_SEM_FLOOR) / max(1e-5, GROUNDEDNESS_SEM_SPAN)))
+            sc = 0.62 * sem_norm + 0.23 * overlap + 0.15 * fact_s
         else:
-            sc = overlap
+            sc = 0.75 * overlap + 0.25 * fact_s
+
+        # Phạt mạnh nếu câu có số liệu/năm bịa đặt không nằm trong nguồn
+        if fact_res["missing_numbers"]:
+            sc = min(sc, 0.45)
+
         scene_scores.append(sc)
-        if sc < 0.50:
+        if sc < GROUNDEDNESS_WEAK_THRESHOLD:
             weak_scenes.append(idx + 1)
 
     avg = float(sum(scene_scores) / max(1, len(scene_scores)))

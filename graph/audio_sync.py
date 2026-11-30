@@ -49,11 +49,20 @@ def _resolve_bgm_file(music_mood: str = "") -> Optional[Path]:
     bgm_dir = Path(__file__).resolve().parent.parent / "assets" / "bgm"
     if not bgm_dir.exists():
         return None
-    # Nếu có mood khớp tên file cụ thể
+    # Nếu có mood khớp tên file cụ thể hoặc gợi ý theo visual_mood
     if music_mood:
-        slug = re.sub(r"[^a-z0-9]+", "_", music_mood.lower()).strip("_")
+        mood_low = music_mood.lower()
+        slug = re.sub(r"[^a-z0-9]+", "_", mood_low).strip("_")
         for candidate in (f"{slug}.mp3", f"{slug}.wav"):
             p = bgm_dir / candidate
+            if p.exists():
+                return p
+        if any(k in mood_low for k in ("piano", "calm", "buồn", "triết", "lắng", "nhân sinh", "tâm lý", "êm", "swiss", "sepia")):
+            p = bgm_dir / "cinematic_piano_ambient.mp3"
+            if p.exists():
+                return p
+        if any(k in mood_low for k in ("phonk", "nhanh", "dồn dập", "công nghệ", "tài chính", "chiến", "glitch", "neon", "action", "cyberpunk")):
+            p = bgm_dir / "tiktok_mystery_phonk.mp3"
             if p.exists():
                 return p
     # Mặc định ưu tiên bản nhạc Dark Mystery Suspense đập bass kịch tính chuẩn phong cách review TikTok cuốn hút
@@ -100,6 +109,34 @@ def _loop_audio_smooth(bgm_arr: np.ndarray, num_samples: int, sample_rate: int) 
             pos += take
 
     return out[:num_samples]
+
+
+def _smooth_attack_release(
+    env: np.ndarray,
+    sample_rate: int,
+    attack_ms: float = 25.0,
+    release_ms: float = 350.0,
+) -> np.ndarray:
+    """Làm mượt bao biên độ với attack nhanh (hạ nhạc kịp thời) và release chậm (nhả nhạc êm, không bị 'bơm')."""
+    if len(env) == 0:
+        return env
+    hop = max(1, int(0.005 * sample_rate))
+    blocks = env[: (len(env) // hop) * hop].reshape(-1, hop).mean(axis=1) if len(env) >= hop else env
+    dt = hop / float(sample_rate)
+    a_att = 1.0 - float(np.exp(-dt / max(1e-4, attack_ms / 1000.0)))
+    a_rel = 1.0 - float(np.exp(-dt / max(1e-4, release_ms / 1000.0)))
+    out_b = np.empty_like(blocks)
+    cur = float(blocks[0])
+    for i in range(len(blocks)):
+        x = float(blocks[i])
+        alpha = a_att if x > cur else a_rel
+        cur = cur + alpha * (x - cur)
+        out_b[i] = cur
+    if len(blocks) == len(env):
+        return out_b
+    x_old = np.linspace(0.0, 1.0, len(out_b))
+    x_new = np.linspace(0.0, 1.0, len(env))
+    return np.interp(x_new, x_old, out_b).astype(np.float32)
 
 
 def _generate_cinematic_ambient_bgm(
@@ -159,10 +196,9 @@ def _generate_cinematic_ambient_bgm(
         pad = signal.sosfilt(sos_lp, pad).astype(np.float32)
         pad = pad / (np.max(np.abs(pad)) + 1e-6)
 
-    # Auto-Ducking chuẩn phong cách kịch tính TikTok (nhạc to căng tràn):
-    # Khi có giọng đọc: giữ mức 68% để tiếng beat đập bass mạnh mẽ, to rõ gấp đôi
-    # Khi nghỉ câu: ngân lên 95% tạo không khí dồn dập, nghẹt thở
-    ducking_gain = 0.95 - 0.27 * np.clip(voice_env * 1.8, 0.0, 1.0)
+    # Auto-Ducking có attack nhanh (25ms) / release chậm (350ms) tránh tiếng nhạc bị 'bơm'
+    smooth_env = _smooth_attack_release(voice_env, sample_rate, attack_ms=25.0, release_ms=350.0)
+    ducking_gain = 0.95 - 0.27 * np.clip(smooth_env * 1.8, 0.0, 1.0)
     fade_in = np.minimum(1.0, t / 1.0)
     fade_out = np.minimum(1.0, (t[-1] - t) / 1.5) if len(t) > 1 else 1.0
     return (pad * ducking_gain * fade_in * fade_out).astype(np.float32)
@@ -237,8 +273,85 @@ def vn_number_to_words(n: int) -> str:
     return " ".join(parts)
 
 
+_VI_PRONUNCIATION_MAP = {
+    "NASA": "na xa",
+    "UNESCO": "iu nét cô",
+    "GPS": "gi pi ét",
+    "DNA": "đi en ây",
+    "CEO": "xi i ô",
+    "GDP": "gi đi pi",
+    "USB": "iu ét bi",
+    "COVID": "cô vít",
+    "VTV": "vê tê vê",
+    "AI": "ây ai",
+    "π": "pi",
+}
+
+_ROMAN_VALUES = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100, "D": 500, "M": 1000}
+
+
+def _roman_to_int(s: str) -> Optional[int]:
+    if not s or not re.fullmatch(r"[IVXLCDM]+", s):
+        return None
+    total = 0
+    prev = 0
+    for ch in reversed(s):
+        val = _ROMAN_VALUES[ch]
+        total = total - val if val < prev else total + val
+        prev = val
+    return total if 1 <= total <= 3999 else None
+
+
 def normalize_vi_text_for_tts(text: str) -> str:
-    """Chuẩn hoá văn bản cho VITS: số -> chữ, % -> phần trăm, bỏ ký hiệu lạ."""
+    """Chuẩn hoá văn bản tiếng Việt cho TTS: từ điển phát âm, số thập phân, %, đơn vị, La Mã, ngày tháng, khoảng năm."""
+    t = text
+
+    # 1. Ký hiệu & từ điển phát âm tên riêng / viết tắt
+    t = t.replace("π", " pi ")
+    for abbr, spoken in _VI_PRONUNCIATION_MAP.items():
+        if abbr == "π":
+            continue
+        t = re.sub(r"\b" + re.escape(abbr) + r"\b", spoken, t)
+
+    # 2. Đơn vị đo lường phổ biến
+    unit_rules = [
+        (r"(\d+(?:[.,]\d+)?)\s*km/h\b", r"\1 ki lô mét trên giờ"),
+        (r"(\d+(?:[.,]\d+)?)\s*m/s\b", r"\1 mét trên giây"),
+        (r"(\d+(?:[.,]\d+)?)\s*°\s*C\b", r"\1 độ xê"),
+        (r"(\d+(?:[.,]\d+)?)\s*°\s*F\b", r"\1 độ ép"),
+        (r"(\d+(?:[.,]\d+)?)\s*km²\b", r"\1 ki lô mét vuông"),
+        (r"(\d+(?:[.,]\d+)?)\s*m²\b", r"\1 mét vuông"),
+        (r"(\d+(?:[.,]\d+)?)\s*kg\b", r"\1 ki lô gam"),
+        (r"(\d+(?:[.,]\d+)?)\s*km\b", r"\1 ki lô mét"),
+        (r"(\d+(?:[.,]\d+)?)\s*cm\b", r"\1 xen ti mét"),
+        (r"(\d+(?:[.,]\d+)?)\s*mm\b", r"\1 mi li mét"),
+        (r"(\d+(?:[.,]\d+)?)\s*%", r"\1 phần trăm"),
+    ]
+    for pat, repl in unit_rules:
+        t = re.sub(pat, repl, t, flags=re.IGNORECASE)
+
+    # 3. Khoảng năm (ví dụ 1945–1975 hoặc 1945-1975) và ngày tháng (dd/mm/yyyy hoặc dd/mm)
+    t = re.sub(r"\b(\d{3,4})\s*[-–—]\s*(\d{3,4})\b", r"\1 đến \2", t)
+    t = re.sub(r"\b(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})\b", r"ngày \1 tháng \2 năm \3", t)
+    t = re.sub(r"\b(\d{1,2})/(\d{1,2})\b", r"ngày \1 tháng \2", t)
+
+    # 4. Số La Mã đứng sau ngữ cảnh (thế kỷ, quý, chương, phần, tập, vua...) hoặc >= 2 ký tự viết hoa
+    def _roman_ctx(m: "re.Match[str]") -> str:
+        prefix, rom = m.group(1), m.group(2)
+        val = _roman_to_int(rom)
+        return f"{prefix} {val}" if val is not None else m.group(0)
+
+    t = re.sub(
+        r"\b(thế kỷ|quý|chương|phần|tập|đời|lần|hạng|khu)\s+([IVXLCDM]{1,6})\b",
+        _roman_ctx,
+        t,
+        flags=re.IGNORECASE,
+    )
+    t = re.sub(r"\b([IVXLCDM]{2,6})\b", lambda m: str(_roman_to_int(m.group(1)) or m.group(1)), t)
+
+    # 5. Số thập phân (3.14 hoặc 3,14) -> "3 phẩy 14" (giữ phân cách hàng nghìn 1.000.000)
+    t = re.sub(r"(?<=\d),(?=\d)", " phẩy ", t)
+    t = re.sub(r"\b(\d+)\.(\d{1,2}|\d{4,})\b", r"\1 phẩy \2", t)
 
     def _num(m: "re.Match[str]") -> str:
         raw = m.group(0).replace(".", "").replace(" ", "")
@@ -247,8 +360,6 @@ def normalize_vi_text_for_tts(text: str) -> str:
         except ValueError:
             return m.group(0)
 
-    t = re.sub(r"(\d+(?:[.,]\d+)?)\s*%", lambda m: m.group(1) + " phần trăm", text)
-    t = re.sub(r"(?<=\d),(?=\d)", " phẩy ", t)
     t = re.sub(r"\d{1,3}(?:\.\d{3})+|\d+", _num, t)
     t = t.replace("&", " và ").replace("/", " trên ")
     t = re.sub(r"[\"“”()\[\]*#_~^<>|\\]", "", t)

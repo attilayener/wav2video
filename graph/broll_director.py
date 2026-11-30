@@ -63,6 +63,7 @@ BROLL_SCRIPT_SCHEMA: Dict[str, Any] = {
                     "title": {"type": "STRING"},
                     "narration_vn": {"type": "STRING"},
                     "visual_mood": {"type": "STRING"},
+                    "broll_query_en": {"type": "STRING"},
                 },
                 "required": ["section_index", "title", "narration_vn", "visual_mood"],
             },
@@ -74,6 +75,22 @@ BROLL_SCRIPT_SCHEMA: Dict[str, Any] = {
 
 def _get_ffmpeg_bin() -> str:
     return imageio_ffmpeg.get_ffmpeg_exe()
+
+
+def _check_ytdlp_version(ytdlp_cmd: List[str]) -> str:
+    """Kiểm tra phiên bản yt-dlp và cảnh báo nếu quá cũ (YouTube thường xuyên đổi API)."""
+    try:
+        res = subprocess.run([*ytdlp_cmd, "--version"], capture_output=True, text=True, timeout=8)
+        ver = res.stdout.strip()
+        if ver:
+            print(f"   [yt-dlp] Phiên bản hiện tại: {ver}")
+            year = int(ver.split(".")[0]) if ver[0].isdigit() else 2026
+            if year < 2025:
+                print("   ⚠️ [yt-dlp Warning] Phiên bản yt-dlp có thể đã cũ, hãy chạy `pip install -U yt-dlp` nếu gặp lỗi tải.")
+            return ver
+    except Exception:
+        pass
+    return "unknown"
 
 
 def _get_ytdlp_cmd() -> List[str]:
@@ -434,6 +451,7 @@ CẤU TRÚC KỊCH BẢN & CHỐNG KẾT "CỤT":
 
 YÊU CẦU VỀ TÌM KIẾM B-ROLL FOOTAGE (CỰC KỲ QUAN TRỌNG):
 - Trong trường `broll_search_queries`: Hãy gợi ý 3 đến 5 cụm từ tìm kiếm video tư liệu bằng tiếng Anh trên YouTube.
+- Trong từng section: Điền trường `broll_query_en` (1 cụm từ tìm kiếm tiếng Anh ngắn gọn khớp riêng nội dung cảnh đó + tên chủ đề chính).
 - BẮT BUỘC MỖI CỤM TỪ PHẢI CHỨA TÊN CHỦ ĐỀ CHÍNH BẰNG TIẾNG ANH của "{topic}" (ví dụ với Số Pi phải có chữ `pi` hoặc `number pi`; với Tần Thủy Hoàng phải có `terracotta army` hoặc `qin shi huang`).
 - TUYỆT ĐỐI KHÔNG sinh các từ khóa chung chung không có tên chủ đề (cấm kiểu `"abstract dark grid"`, `"coordinate system"`, `"glowing lines"` đứng một mình gây tải nhầm video lạc đề).
 - Phong cách thị giác tham khảo: "{ui_model['name']}" (`{ui_model['broll_hint']}`).
@@ -527,25 +545,52 @@ def _generate_fallback_topic_broll(
     aspect_ratio: str = "9:16",
     count: int = 4,
 ) -> List[Path]:
-    """Tự động sinh footage B-roll điện ảnh HD chuẩn 100% theo đúng chủ đề khi YouTube/yt-dlp gặp sự cố mạng."""
-    print(f"\n🎨 [B-Roll Studio] Đang tự động kiến tạo video tư liệu điện ảnh HD đúng chuẩn chủ đề '{topic_text}'...")
-    import requests
-    import urllib.parse
-
+    """Tạo footage B-roll dự phòng: ưu tiên thư viện ảnh/clip cục bộ (`assets/default_scenes/`) trước, không phụ thuộc website ngoài."""
     ff = _get_ffmpeg_bin()
     target_w, target_h = (1080, 1920) if aspect_ratio == "9:16" else (1920, 1080)
     generated_clips: List[Path] = []
 
+    local_assets_dir = Path(__file__).resolve().parent.parent / "assets" / "default_scenes"
+    if local_assets_dir.is_dir():
+        local_imgs = sorted(
+            [p for p in local_assets_dir.iterdir() if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".png")]
+        )
+        if local_imgs:
+            print(f"\n🎞️ [B-Roll Local Fallback] Tạo {min(count, len(local_imgs))} clip chuyển động từ thư viện cục bộ `assets/default_scenes/`...")
+            for idx, img_path in enumerate(local_imgs[:count], 1):
+                vid_path = footage_dir / f"broll_topic_{idx}.mp4"
+                zoom_expr = "min(zoom+0.0012,1.20)" if idx % 2 == 1 else "max(1.20-0.0012*on,1.0)"
+                vf = (
+                    f"scale={target_w}:{target_h}:force_original_aspect_ratio=increase,"
+                    f"crop={target_w}:{target_h},"
+                    f"zoompan=z='{zoom_expr}':d=195:s={target_w}x{target_h}:fps=30,"
+                    f"setsar=1"
+                )
+                cmd = [
+                    ff, "-y", "-loop", "1", "-i", str(img_path),
+                    "-vf", vf,
+                    "-c:v", "libx264", "-t", "6.5", "-pix_fmt", "yuv420p",
+                    "-preset", "ultrafast",
+                    str(vid_path),
+                ]
+                res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                if res.returncode == 0 and vid_path.exists():
+                    generated_clips.append(vid_path)
+            if generated_clips:
+                return generated_clips
+
+    print(f"\n🎨 [B-Roll Studio] Đang tạo video dự phòng theo chủ đề '{topic_text}'...")
+    import requests
+    import urllib.parse
+
     en_queries = _translate_topic_to_english_queries(topic_text)
-    base_terms = [q for q in en_queries if q.strip()]
-    if not base_terms:
-        base_terms = [topic_text]
+    base_terms = [q for q in en_queries if q.strip()] or [topic_text]
 
     prompts = [
-        f"{base_terms[0]}, photorealistic documentary photography, cinematic lighting, 8k, National Geographic style, no text, no watermark",
-        f"{base_terms[min(1, len(base_terms)-1)]}, detailed close up shot, dramatic shadows, mysterious atmosphere, highly detailed documentary, 4k",
-        f"{base_terms[min(2, len(base_terms)-1)]}, cinematic establishing wide shot, moody dark atmospheric lighting, documentary archival footage, 4k",
-        f"{base_terms[0]}, high contrast cinematic scene, anamorphic lens, realistic historical documentary, 8k sharp",
+        f"{base_terms[0]}, photorealistic documentary photography, cinematic lighting, 8k, no text, no watermark",
+        f"{base_terms[min(1, len(base_terms)-1)]}, detailed close up shot, dramatic shadows, documentary, 4k",
+        f"{base_terms[min(2, len(base_terms)-1)]}, cinematic establishing wide shot, moody lighting, 4k",
+        f"{base_terms[0]}, high contrast cinematic scene, realistic documentary, 8k sharp",
     ]
 
     for idx, prompt_text in enumerate(prompts[:count], 1):
@@ -558,7 +603,6 @@ def _generate_fallback_topic_broll(
             resp = requests.get(img_url, timeout=25, headers={"User-Agent": "Mozilla/5.0"})
             if resp.status_code == 200 and len(resp.content) > 15000:
                 img_path.write_bytes(resp.content)
-                # Dùng FFmpeg tạo video chuyển động zoom/pan 6.5s mượt mà
                 zoom_expr = "min(zoom+0.0012,1.20)" if idx % 2 == 1 else "max(1.20-0.0012*on,1.0)"
                 vf = (
                     f"zoompan=z='{zoom_expr}':d=195:s={target_w}x{target_h}:fps=30,"
@@ -575,7 +619,7 @@ def _generate_fallback_topic_broll(
                 if res.returncode == 0 and vid_path.exists():
                     generated_clips.append(vid_path)
                     print(f"   ├─ ✅ Tạo thành công footage điện ảnh #{idx}: {vid_path.name}")
-        except Exception as e:
+        except Exception:
             continue
 
     return generated_clips
@@ -721,9 +765,21 @@ def fetch_broll_footage(
 
     # Trường hợp 2: Tự động tìm kiếm & tải qua yt-dlp
     ytdlp_cmd = _get_ytdlp_cmd()
+    _check_ytdlp_version(ytdlp_cmd)
     ff_bin = _get_ffmpeg_bin()
+    cache_dir = Path(WORKSPACE_DIR) / "footage_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
     downloaded_files: List[Path] = list(existing_videos)
+    source_records: List[Dict[str, Any]] = []
     print(f"\n🔍 [B-Roll Auto-Fetch] Hệ thống tự động tìm và kiểm duyệt video tư liệu đúng chủ đề qua yt-dlp...")
+
+    # Thử dùng CLIP local để lọc thumbnail trước khi tải video (0-token, tự bỏ qua nếu offline/chưa tải CLIP)
+    clip_scorer = None
+    try:
+        from graph.visual_scorer import VisualFeatureScorer
+        clip_scorer = VisualFeatureScorer(use_clip=True)
+    except Exception:
+        clip_scorer = None
 
     # ƯU TIÊN SỐ 1: Các từ khóa tiếng Anh chuyên sâu do LLM biên kịch tạo ra
     combined_queries: List[str] = []
@@ -741,18 +797,18 @@ def fetch_broll_footage(
             if en_q not in combined_queries:
                 combined_queries.append(en_q)
 
-    for query in combined_queries[:4]:
+    for query in combined_queries[:5]:
         clean_q = query.strip()
         if not clean_q:
             continue
         print(f"   ├─ Đang tìm kiếm: \"{clean_q}\"...")
 
-        # BƯỚC A: Quét nhanh metadata (ID, Tiêu đề, Thời lượng) để lọc rác trước khi tải
+        # BƯỚC A: Quét nhanh metadata (ID, Tiêu đề, Thời lượng, Kênh, License, Thumbnail)
         cand_list: List[Dict[str, Any]] = []
         search_cmd = [
             *ytdlp_cmd,
             "--flat-playlist",
-            "--print", "%(id)s\t%(title)s\t%(duration)s",
+            "--print", "%(id)s\t%(title)s\t%(duration)s\t%(channel)s\t%(license)s\t%(thumbnail)s",
             f"ytsearch6:{clean_q}",
         ]
         try:
@@ -769,14 +825,24 @@ def fetch_broll_footage(
                                 vid_dur = float(parts[2])
                             except Exception:
                                 pass
-                        cand_list.append({"id": vid_id, "title": vid_title, "duration": vid_dur})
+                        vid_channel = parts[3].strip() if len(parts) >= 4 and parts[3].strip() != "NA" else ""
+                        vid_license = parts[4].strip() if len(parts) >= 5 and parts[4].strip() != "NA" else ""
+                        vid_thumb = parts[5].strip() if len(parts) >= 6 and parts[5].strip() != "NA" else ""
+                        cand_list.append({
+                            "id": vid_id,
+                            "title": vid_title,
+                            "duration": vid_dur,
+                            "channel": vid_channel,
+                            "license": vid_license,
+                            "thumbnail": vid_thumb,
+                            "url": f"https://www.youtube.com/watch?v={vid_id}",
+                        })
         except Exception:
             pass
 
-        # BƯỚC B: Kiểm duyệt chất lượng & độ liên quan của tiêu đề
+        # BƯỚC B: Kiểm duyệt độ liên quan tiêu đề + ưu tiên Creative Commons + lọc thumbnail bằng CLIP
         valid_candidates: List[Dict[str, Any]] = []
         for cand in cand_list:
-            v_id = cand["id"]
             v_title = cand["title"]
             v_dur = cand["duration"]
             if v_dur > 0 and (v_dur < 25 or v_dur > 1800):
@@ -784,17 +850,51 @@ def fetch_broll_footage(
             if not _is_title_topic_relevant(v_title, clean_q, topic_text):
                 print(f"   │  └─ ⚠️ Bỏ qua video không khớp chủ đề: \"{v_title[:55]}...\"")
                 continue
+
+            # Lọc sớm qua thumbnail bằng CLIP nếu có ảnh thumbnail
+            thumb_url = cand.get("thumbnail") or ""
+            if clip_scorer is not None and thumb_url.startswith("http"):
+                try:
+                    import requests
+                    from PIL import Image
+                    import io
+                    r_th = requests.get(thumb_url, timeout=6)
+                    if r_th.status_code == 200 and len(r_th.content) > 1000:
+                        with Image.open(io.BytesIO(r_th.content)) as im_th:
+                            clip_s, _ = clip_scorer._clip_scores([im_th.convert("RGB")], clean_q, "NO_HUMAN_BROLL")
+                        if clip_s is not None:
+                            cand["thumb_clip"] = clip_s
+                            if clip_s < 0.16:
+                                print(f"   │  └─ ⚠️ Bỏ qua vì thumbnail lệch ngữ nghĩa (CLIP={clip_s:.2f}): \"{v_title[:45]}...\"")
+                                continue
+                except Exception:
+                    pass
+
+            cand["is_cc"] = "creative commons" in (cand.get("license") or "").lower()
             valid_candidates.append(cand)
 
-        # BƯỚC C: Tải video đã được kiểm duyệt chuẩn 100%
+        # Ưu tiên Creative Commons trước, sau đó đến điểm thumbnail CLIP
+        valid_candidates.sort(key=lambda c: (1 if c.get("is_cc") else 0, float(c.get("thumb_clip") or 0.25)), reverse=True)
+
+        # BƯỚC C: Dùng cache theo video_id hoặc tải mới bằng --download-sections
         if valid_candidates:
-            for cand in valid_candidates[:1]:  # Lấy 1 video chất lượng nhất mỗi query
+            for cand in valid_candidates[:1]:
                 vid_id = cand["id"]
                 vid_title = cand["title"]
                 out_path = footage_dir / f"broll_{vid_id}.mp4"
+                cached_path = cache_dir / f"broll_{vid_id}.mp4"
+
                 if out_path.exists() and out_path.stat().st_size > 500_000:
                     if out_path not in downloaded_files:
                         downloaded_files.append(out_path)
+                        source_records.append({**cand, "file": out_path.name, "cached": True})
+                    continue
+
+                if cached_path.exists() and cached_path.stat().st_size > 500_000:
+                    shutil.copy2(cached_path, out_path)
+                    downloaded_files.append(out_path)
+                    source_records.append({**cand, "file": out_path.name, "cached": True})
+                    print(f"   │  └─ ⚡ Dùng lại từ cache ({vid_id}): \"{vid_title[:50]}\"")
                     continue
 
                 dl_cmd = [
@@ -811,11 +911,16 @@ def fetch_broll_footage(
                     f"https://www.youtube.com/watch?v={vid_id}",
                 ]
                 try:
-                    res_dl = subprocess.run(dl_cmd, capture_output=True, text=True, timeout=50)
+                    subprocess.run(dl_cmd, capture_output=True, text=True, timeout=50)
                     for f in footage_dir.iterdir():
                         if f.is_file() and f.suffix.lower() in valid_exts and f.stat().st_size > 500_000:
                             if not f.name.startswith("broll_topic_") and f not in downloaded_files:
                                 downloaded_files.append(f)
+                                try:
+                                    shutil.copy2(f, cache_dir / f.name)
+                                except Exception:
+                                    pass
+                                source_records.append({**cand, "file": f.name, "cached": False})
                                 print(f"   │  └─ ✅ Đã duyệt & tải B-Roll chuẩn chủ đề: \"{vid_title[:50]}\" ({f.stat().st_size / (1024*1024):.1f} MB)")
                 except Exception as e:
                     print(f"   │  └─ yt-dlp bỏ qua ({e})")
@@ -824,6 +929,14 @@ def fetch_broll_footage(
 
         if len(downloaded_files) >= 2:
             break
+
+    if source_records:
+        try:
+            (run_dir / "footage_sources.json").write_text(
+                json.dumps(source_records, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        except Exception:
+            pass
 
     if downloaded_files:
         print(f"🎬 [B-Roll Auto-Fetch] Đã sẵn sàng {len(downloaded_files)} video tư liệu thực tế.")
@@ -918,30 +1031,177 @@ def _get_video_duration(video_path: Path) -> float:
     return 60.0
 
 
-def _is_cut_usable(cut_path: Path, min_brightness: float = 12.0) -> bool:
+def _compute_dhash(pil_img: Any, hash_size: int = 8) -> int:
+    """Tính perceptual dHash 64-bit để phát hiện và chống trùng lặp cảnh B-Roll."""
+    import numpy as np
+    gray = pil_img.convert("L").resize((hash_size + 1, hash_size))
+    arr = np.asarray(gray, dtype=np.int16)
+    diff = arr[:, 1:] > arr[:, :-1]
+    h = 0
+    for bit in diff.flatten():
+        h = (h << 1) | int(bool(bit))
+    return h
+
+
+def _hamming_distance(h1: int, h2: int) -> int:
+    return (h1 ^ h2).bit_count()
+
+
+def _inspect_cut_quality(
+    cut_path: Path,
+    min_brightness: float = 18.0,
+    min_laplacian_var: float = 14.0,
+    max_text_density: float = 0.055,
+    seen_hashes: Optional[List[int]] = None,
+    scorer: Any = None,
+    section_prompt: str = "",
+    no_human: bool = False,
+) -> Dict[str, Any]:
     """
-    Kiểm duyệt chất lượng hình ảnh của đoạn cắt:
-    - Bỏ qua các đoạn cắt hỏng hoặc màn hình đen ngòm (độ sáng trung bình < min_brightness).
+    Kiểm duyệt đa tầng cho một đoạn cắt B-Roll (3 frame đầu/giữa/cuối):
+    - Phát hiện tối đen, đứng hình (static), mờ (Laplacian), chữ/watermark (đáy/đỉnh/góc),
+      viền đen letterbox, nhảy cảnh giữa chừng, trùng lặp pHash/dHash, và khớp CLIP theo section.
     """
-    ff = _get_ffmpeg_bin()
-    cmd = [
-        ff, "-ss", "0.5", "-i", str(cut_path),
-        "-vframes", "1", "-f", "image2pipe",
-        "-vcodec", "rawvideo", "-pix_fmt", "gray", "-"
+    import numpy as np
+    from PIL import Image
+    from graph.visual_scorer import _laplacian_var, extract_video_keyframes
+
+    frames = extract_video_keyframes(cut_path, max_frames=3)
+    if not frames:
+        return {"usable": False, "reason": "no_frames"}
+
+    grays = [np.asarray(im.convert("L"), dtype=np.float32) for im in frames]
+    mean_b = float(np.mean([g.mean() for g in grays]))
+    if mean_b < min_brightness:
+        return {"usable": False, "reason": "dark"}
+
+    # 1. Đứng hình (static) hoặc nhảy cảnh đột ngột (scene cut bên trong 1 đoạn)
+    if len(grays) >= 2:
+        diffs = [float(np.mean(np.abs(grays[i + 1] - grays[i]))) for i in range(len(grays) - 1)]
+        if max(diffs) < 1.0:
+            return {"usable": False, "reason": "static"}
+        if max(diffs) > 58.0:
+            return {"usable": False, "reason": "scene_cut_inside"}
+
+    # 2. Độ nét Laplacian
+    sharpness = float(np.mean([_laplacian_var(g) for g in grays]))
+    if sharpness < min_laplacian_var:
+        return {"usable": False, "reason": "blurry"}
+
+    # 3. Chữ/logo ở 25% đáy, 15% đỉnh và viền đen letterbox
+    mid_g = grays[len(grays) // 2]
+    h, _w = mid_g.shape
+    top_band = mid_g[: max(1, int(h * 0.15)), :]
+    bot_band = mid_g[int(h * 0.75) :, :]
+    center_band = mid_g[int(h * 0.25) : int(h * 0.75), :]
+
+    if center_band.mean() > 35.0 and (top_band.mean() < 6.0 and bot_band.mean() < 6.0):
+        return {"usable": False, "reason": "letterbox"}
+
+    top_white = float(np.mean(top_band > 238))
+    bot_white = float(np.mean(bot_band > 238))
+    # Kiểm tra thêm 4 góc (15% x 15%) để bắt logo/watermark nhà đài ở góc khung hình
+    cw, ch = max(1, int(_w * 0.15)), max(1, int(h * 0.15))
+    corners = [
+        mid_g[:ch, :cw],
+        mid_g[:ch, -cw:],
+        mid_g[-ch:, :cw],
+        mid_g[-ch:, -cw:],
     ]
-    try:
-        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        if not res.stdout:
-            return False
-        raw_bytes = res.stdout
-        avg = sum(raw_bytes) / float(len(raw_bytes))
-        if avg < min_brightness:
-            return False
-        return True
-    except Exception:
-        return True
-    except Exception:
-        return True
+    corner_white = max(float(np.mean(c > 240)) for c in corners)
+    if top_white > max_text_density or bot_white > max_text_density or corner_white > (max_text_density * 1.4):
+        return {"usable": False, "reason": "text_watermark"}
+
+    # 4. Chống trùng lặp bằng dHash
+    dhash = _compute_dhash(frames[len(frames) // 2])
+    if seen_hashes:
+        if any(_hamming_distance(dhash, prev_h) <= 6 for prev_h in seen_hashes):
+            return {"usable": False, "reason": "duplicate_dhash"}
+
+    # 5. Chấm CLIP khớp section & lọc dính người (nếu NO_HUMAN_BROLL)
+    clip_score = 0.25
+    if scorer is not None:
+        try:
+            intent = "NO_HUMAN_BROLL" if no_human else "HUMAN_NO_LIPSYNC"
+            s_clip, human_det = scorer._clip_scores(frames, section_prompt or "documentary", intent)
+            if no_human and human_det:
+                return {"usable": False, "reason": "human_detected"}
+            if s_clip is not None:
+                clip_score = float(s_clip)
+        except Exception:
+            pass
+
+    return {"usable": True, "reason": "ok", "dhash": dhash, "clip_score": clip_score, "sharpness": sharpness}
+
+
+def _is_cut_usable(cut_path: Path, min_brightness: float = 18.0) -> bool:
+    """Wrapper tương thích ngược kiểm duyệt nhanh 1 đoạn cắt."""
+    return bool(_inspect_cut_quality(cut_path, min_brightness=min_brightness).get("usable", True))
+
+
+def _plan_speech_cadence_shots(
+    sections: List[Dict[str, Any]],
+    timings: List[Tuple[float, float]],
+    total_duration_sec: float,
+    default_shot_sec: float = 4.0,
+) -> List[Dict[str, Any]]:
+    """
+    Lập lịch cắt cảnh bám theo nhịp thoại từng section (rời ranh giới câu tự nhiên thay vì bước cố định).
+    """
+    slots: List[Dict[str, Any]] = []
+    if sections and timings and len(sections) == len(timings):
+        cursor = 0.0
+        for idx, (sec, (st, en)) in enumerate(zip(sections, timings)):
+            sec_start = max(cursor, float(st))
+            sec_end = float(en)
+            if idx == len(sections) - 1:
+                sec_end = max(sec_end, total_duration_sec)
+            sec_dur = max(0.0, sec_end - sec_start)
+            if sec_dur < 0.5:
+                continue
+            # Tách theo câu bên trong section để đổi cảnh đúng ranh giới câu theo tỷ lệ số từ
+            narr_text = _extract_narration(sec)
+            sents = [s.strip() for s in re.split(r"(?<=[.?!])\s+", narr_text) if s.strip()] if narr_text else []
+            prompt_hint = str(
+                sec.get("broll_query_en") or sec.get("visual_mood") or sec.get("title") or "documentary"
+            ).strip()
+            if len(sents) >= 2:
+                word_counts = [max(1, len(s.split())) for s in sents]
+                total_w = float(sum(word_counts))
+                for s_text, wc in zip(sents, word_counts):
+                    s_dur = sec_dur * (wc / total_w)
+                    n_sub = max(1, int(round(s_dur / 4.2))) if s_dur > 6.0 else 1
+                    sub_d = s_dur / float(n_sub)
+                    for _ in range(n_sub):
+                        slots.append({
+                            "duration": round(sub_d, 3),
+                            "section_index": sec.get("section_index", idx + 1),
+                            "prompt": prompt_hint,
+                        })
+            else:
+                n_sub = max(1, int(round(sec_dur / 4.2)))
+                sub_dur = sec_dur / float(n_sub)
+                for _ in range(n_sub):
+                    slots.append({
+                        "duration": round(sub_dur, 3),
+                        "section_index": sec.get("section_index", idx + 1),
+                        "prompt": prompt_hint,
+                    })
+            cursor = sec_end
+        if slots:
+            return slots
+
+    cur = 0.0
+    idx = 0
+    while cur < total_duration_sec:
+        rem = total_duration_sec - cur
+        d = min(default_shot_sec, rem)
+        if d < 0.5:
+            break
+        slots.append({"duration": round(d, 3), "section_index": idx + 1, "prompt": "documentary"})
+        cur += d
+        idx += 1
+    return slots
 
 
 def assemble_broll_video(
@@ -950,12 +1210,16 @@ def assemble_broll_video(
     run_dir: Path,
     aspect_ratio: str = "9:16",
     shot_duration: float = 4.0,
+    sections: Optional[List[Dict[str, Any]]] = None,
+    timings: Optional[List[Tuple[float, float]]] = None,
+    topic: str = "",
+    no_human: bool = False,
 ) -> Path:
     """
-    Cắt và đan xen các đoạn B-roll 3s - 5s để phủ kín toàn bộ thời lượng audio.
-    - Chuẩn hóa về độ phân giải yêu cầu:
-      + 9:16: 1080x1920 (TikTok/Shorts/Reels)
-      + 16:9: 1920x1080 (YouTube/Facebook)
+    Cắt và đan xen các đoạn B-roll theo nhịp thoại từng section:
+    - Chấm điểm CLIP cho các ứng viên mỗi slot để khớp hình với lời.
+    - Kiểm duyệt 3 frame (tối, đứng hình, mờ, chữ/watermark, letterbox, nhảy cảnh).
+    - Chống trùng lặp bằng dHash & đồng bộ màu bằng Reinhard ContinuityHarmonizer.
     """
     ff = _get_ffmpeg_bin()
     target_w, target_h = (1080, 1920) if aspect_ratio == "9:16" else (1920, 1080)
@@ -964,78 +1228,173 @@ def assemble_broll_video(
     cuts_dir = run_dir / "cuts"
     cuts_dir.mkdir(parents=True, exist_ok=True)
 
-    # Thu thập thời lượng từng video nguồn
-    footage_info: List[Dict[str, Any]] = []
-    for fp in footage_files:
-        dur = _get_video_duration(fp)
-        footage_info.append({"path": fp, "duration": dur})
+    footage_info: List[Dict[str, Any]] = [
+        {"path": fp, "duration": _get_video_duration(fp)} for fp in footage_files
+    ]
 
-    print(f"\n🎬 [B-Roll Video Assembler] Đang cắt ghép B-roll phủ kín {total_duration_sec:.1f}s (Khổ {aspect_ratio}: {target_w}x{target_h})...")
+    slots = _plan_speech_cadence_shots(sections or [], timings or [], total_duration_sec, default_shot_sec=shot_duration)
+    print(f"\n🎬 [B-Roll Video Assembler] Cắt ghép {len(slots)} cảnh theo nhịp thoại phủ kín {total_duration_sec:.1f}s ({target_w}x{target_h})...")
 
-    # Tạo danh sách các cut
-    current_time = 0.0
-    shot_index = 0
+    scorer = None
+    try:
+        from graph.visual_scorer import VisualFeatureScorer
+        scorer = VisualFeatureScorer(use_clip=True)
+    except Exception:
+        scorer = None
+
+    vf_base = (
+        f"scale={target_w}:{target_h}:force_original_aspect_ratio=increase,"
+        f"crop={target_w}:{target_h},setsar=1,fps={VIDEO_FPS}"
+    )
+
     cut_files: List[Path] = []
+    seen_hashes: List[int] = []
+    rejection_counts: Dict[str, int] = {}
+    clip_scores_used: List[float] = []
+    cuts_provenance: List[Dict[str, Any]] = []
 
-    while current_time < total_duration_sec:
-        rem = total_duration_sec - current_time
-        curr_shot_dur = min(shot_duration, rem)
-        if curr_shot_dur < 0.5:
-            break
+    for shot_index, slot in enumerate(slots):
+        curr_shot_dur = float(slot["duration"])
+        slot_prompt = str(slot.get("prompt") or topic or "documentary")
 
-        # Chọn video nguồn luân phiên
-        src_meta = footage_info[shot_index % len(footage_info)]
-        src_path = src_meta["path"]
-        src_dur = max(curr_shot_dur + 1.0, src_meta["duration"])
+        # Sinh tối đa 3 ứng viên từ các video nguồn / vị trí khác nhau để CLIP chọn đoạn khớp nhất
+        best_cand: Optional[Dict[str, Any]] = None
+        for cand_idx in range(3):
+            src_meta = footage_info[(shot_index + cand_idx) % len(footage_info)]
+            src_path = src_meta["path"]
+            src_dur = max(curr_shot_dur + 1.0, src_meta["duration"])
+            stride = 6.5
+            attempt_start = max(
+                2.0,
+                ((shot_index * stride + cand_idx * 11.3) % max(1.0, (src_dur - curr_shot_dur - 1.0))),
+            )
 
-        # Tính start time trong video nguồn để lấy các đoạn khác nhau (không lặp một chỗ)
-        # Sử dụng bước nhảy so le (stride)
-        stride = 6.5
-        start_sec = ((shot_index * stride) % max(1.0, (src_dur - curr_shot_dur - 1.0)))
-        # Bỏ qua 2s đầu để tránh màn đen hoặc tiêu đề
-        start_sec = max(2.0, start_sec)
-
-        cut_filename = cuts_dir / f"cut_{shot_index:04d}.mp4"
-
-        # Bộ lọc scale & crop chuyển sang 9:16 hoặc 16:9 sắc nét
-        vf = (
-            f"scale={target_w}:{target_h}:force_original_aspect_ratio=increase,"
-            f"crop={target_w}:{target_h},setsar=1,fps={VIDEO_FPS}"
-        )
-
-        cut_ok = False
-        attempt_start = start_sec
-        for attempt in range(5):
+            cand_file = cuts_dir / f"cand_{shot_index:04d}_{cand_idx}.mp4"
             cmd = [
                 ff, "-y",
                 "-ss", f"{attempt_start:.2f}",
                 "-t", f"{curr_shot_dur:.2f}",
                 "-i", str(src_path),
-                "-vf", vf,
+                "-vf", vf_base,
                 "-c:v", "libx264",
                 "-preset", "ultrafast",
                 "-crf", "22",
                 "-an",
-                str(cut_filename),
+                str(cand_file),
             ]
             res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            if res.returncode == 0 and cut_filename.exists() and _is_cut_usable(cut_filename):
-                cut_ok = True
+            if res.returncode != 0 or not cand_file.exists():
+                rejection_counts["ffmpeg_err"] = rejection_counts.get("ffmpeg_err", 0) + 1
+                continue
+
+            q = _inspect_cut_quality(
+                cand_file,
+                seen_hashes=seen_hashes,
+                scorer=scorer,
+                section_prompt=slot_prompt,
+                no_human=no_human,
+            )
+            if not q.get("usable"):
+                r = str(q.get("reason", "rejected"))
+                rejection_counts[r] = rejection_counts.get(r, 0) + 1
+                cand_file.unlink(missing_ok=True)
+                continue
+
+            score = float(q.get("clip_score", 0.25))
+            if best_cand is None or score > best_cand["score"]:
+                if best_cand is not None:
+                    best_cand["path"].unlink(missing_ok=True)
+                best_cand = {
+                    "path": cand_file,
+                    "score": score,
+                    "dhash": q.get("dhash"),
+                    "source": src_path.name,
+                    "start_sec": round(attempt_start, 2),
+                }
+            else:
+                cand_file.unlink(missing_ok=True)
+
+            # Nếu không có CLIP hoặc điểm CLIP đã rất tốt (>= 0.28), dừng sớm cho nhanh
+            if scorer is None or score >= 0.28:
                 break
-            # Nếu đoạn cắt bị đen hoặc lỗi, nhảy tới 4.5s tiếp theo để tìm khung hình sáng đẹp
-            attempt_start += 4.5
-            if attempt_start > (src_dur - curr_shot_dur - 1.0):
-                attempt_start = 3.0
 
-        if cut_ok:
+        cut_filename = cuts_dir / f"cut_{shot_index:04d}.mp4"
+        if best_cand is not None:
+            best_cand["path"].replace(cut_filename)
+            if best_cand.get("dhash") is not None:
+                seen_hashes.append(int(best_cand["dhash"]))
+            clip_scores_used.append(float(best_cand["score"]))
+            cuts_provenance.append({
+                "cut": cut_filename.name,
+                "section": slot.get("section_index"),
+                "source": best_cand["source"],
+                "start_sec": best_cand["start_sec"],
+                "duration": curr_shot_dur,
+                "clip_score": round(float(best_cand["score"]), 3),
+            })
             cut_files.append(cut_filename)
-            current_time += curr_shot_dur
-            shot_index += 1
         else:
-            shot_index += 1
-            continue
+            # Fallback an toàn nhất nếu cả 3 ứng viên đều bị loại (lấy đoạn giữa video nguồn)
+            src_meta = footage_info[shot_index % len(footage_info)]
+            safe_ss = max(2.0, min(src_meta["duration"] * 0.35, max(2.0, src_meta["duration"] - curr_shot_dur - 1.0)))
+            subprocess.run(
+                [ff, "-y", "-ss", f"{safe_ss:.2f}", "-t", f"{curr_shot_dur:.2f}", "-i", str(src_meta["path"]),
+                 "-vf", vf_base, "-c:v", "libx264", "-preset", "ultrafast", "-crf", "22", "-an", str(cut_filename)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            if cut_filename.exists():
+                cut_files.append(cut_filename)
 
-    print(f"   ├─ Đã tạo {len(cut_files)} phân đoạn B-roll liên tiếp.")
+    # Đồng bộ màu liên tục (ContinuityHarmonizer) cho các đoạn cắt video từ nhiều nguồn
+    harmonized_count = 0
+    if scorer is not None and len(cut_files) > 1:
+        try:
+            from graph.visual_scorer import _compute_reinhard_linear_params, compute_pair_continuity
+            evs = [scorer.inspect_media(cf, media_type="video", prompt_en=topic) for cf in cut_files]
+            for idx in range(1, len(cut_files)):
+                prev_ev, curr_ev = evs[idx - 1], evs[idx]
+                if prev_ev.get("is_corrupt") or curr_ev.get("is_corrupt"):
+                    continue
+                if compute_pair_continuity(prev_ev, curr_ev) >= 0.75:
+                    continue
+                params = _compute_reinhard_linear_params(
+                    prev_ev["mean_rgb"], prev_ev["std_rgb"], curr_ev["mean_rgb"], curr_ev["std_rgb"], blend=0.55
+                )
+                g, o = params["gains"], params["offsets_255"]
+                lut = (
+                    f"lutrgb=r='clip(val*{g[0]}+{o[0]},0,255)':"
+                    f"g='clip(val*{g[1]}+{o[1]},0,255)':"
+                    f"b='clip(val*{g[2]}+{o[2]},0,255)'"
+                )
+                harm_tmp = cut_files[idx].with_suffix(".harm.mp4")
+                r_h = subprocess.run(
+                    [ff, "-y", "-i", str(cut_files[idx]), "-vf", lut, "-c:v", "libx264", "-preset", "ultrafast", "-crf", "21", "-an", str(harm_tmp)],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+                if r_h.returncode == 0 and harm_tmp.exists():
+                    harm_tmp.replace(cut_files[idx])
+                    harmonized_count += 1
+                    evs[idx] = scorer.inspect_media(cut_files[idx], media_type="video", prompt_en=topic)
+        except Exception:
+            pass
+
+    avg_clip = round(sum(clip_scores_used) / max(1, len(clip_scores_used)), 3) if clip_scores_used else None
+    print(f"   ├─ Đã chốt {len(cut_files)} đoạn cắt | Đồng bộ màu: {harmonized_count} cảnh | CLIP TB: {avg_clip}")
+    if rejection_counts:
+        print(f"   ├─ Đã lọc bỏ ứng viên lỗi: {rejection_counts}")
+    try:
+        (run_dir / "cut_stats.json").write_text(
+            json.dumps({
+                "cuts": len(cut_files),
+                "harmonized": harmonized_count,
+                "avg_clip": avg_clip,
+                "rejected": rejection_counts,
+                "cuts_provenance": cuts_provenance,
+            }, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
 
     # Ghép tất cả các cuts bằng concat demuxer
     concat_list_file = run_dir / "concat_list.txt"
@@ -1258,9 +1617,11 @@ def run_broll_pipeline(
 
     sections: List[Dict[str, Any]] = []
     timings: List[Tuple[float, float]] = []
+    stage_timings: Dict[str, float] = {}
 
     # TRƯỜNG HỢP A: Người dùng cung cấp trực tiếp file Audio/Video tham chiếu (như tiktok_ref.mp4)
     if audio:
+        t0 = time.time()
         p_audio = Path(audio)
         if not p_audio.exists():
             raise FileNotFoundError(f"Không tìm thấy file audio/video: {audio}")
@@ -1280,45 +1641,68 @@ def run_broll_pipeline(
         total_audio_sec = _get_video_duration(wav_path)
         print(f"✅ Đã trích xuất âm thanh: {total_audio_sec:.1f}s (~{total_audio_sec/60:.2f} phút)")
 
-        # Tạo từ khóa tìm kiếm B-roll
         broll_query_topic = topic or p_audio.stem.replace("tiktok_ref", "stonehenge mystery")
         queries = [
             f"{broll_query_topic} 4k cinematic documentary b-roll",
             f"{broll_query_topic} aerial drone 4k footage",
-            "ancient mysteries history documentary footage 4k",
         ]
         script_data = {
             "title": topic or p_audio.stem,
             "broll_search_queries": queries,
             "sections": [],
         }
+        stage_timings["audio_sec"] = round(time.time() - t0, 2)
 
-    # TRƯỜNG HỢP B: LLM soạn kịch bản và sinh giọng đọc AI theo số phút yêu cầu
+    # TRƯỜNG HỢP B: LLM soạn kịch bản và sinh giọng đọc AI (có Checkpoint từng stage)
     else:
-        # BƯỚC 1: LLM soạn kịch bản dài phù hợp số phút yêu cầu (hoặc lấy từ script_file)
-        if script_file and Path(script_file).exists():
+        # BƯỚC 1 (Checkpoint: broll_script.json)
+        t_s1 = time.time()
+        script_ckpt = run_dir / "broll_script.json"
+        if script_ckpt.exists() and script_ckpt.stat().st_size > 100:
+            print(f"\n♻️ [Checkpoint] Dùng lại kịch bản đã tạo: {script_ckpt.name}")
+            script_data = json.loads(script_ckpt.read_text(encoding="utf-8"))
+        elif script_file and Path(script_file).exists():
             print(f"\n📋 [B-Roll Director] Nạp kịch bản 3-5 phút từ file: {script_file}")
             script_data = json.loads(Path(script_file).read_text(encoding="utf-8"))
+            script_ckpt.write_text(json.dumps(script_data, ensure_ascii=False, indent=2), encoding="utf-8")
         else:
-            script_data = generate_broll_script(
-                topic=topic,
-                duration_mins=duration_mins,
-            )
-        (run_dir / "broll_script.json").write_text(
-            json.dumps(script_data, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+            script_data = generate_broll_script(topic=topic, duration_mins=duration_mins)
+            script_ckpt.write_text(json.dumps(script_data, ensure_ascii=False, indent=2), encoding="utf-8")
+        stage_timings["script_sec"] = round(time.time() - t_s1, 2)
 
-        # BƯỚC 2: Thu âm thuyết minh & nhạc nền auto-ducking
+        # BƯỚC 2 (Checkpoint: voiceover_studio.wav + audio_timings.json)
+        t_s2 = time.time()
         sections = script_data.get("sections", [])
-        wav_path, timings, total_audio_sec = synthesize_broll_narration(
-            sections=sections,
-            run_dir=run_dir,
-            voice_name=voice,
-            speed_rate=speed,
-        )
-        queries = script_data.get("broll_search_queries", [])
+        wav_path = run_dir / "voiceover_studio.wav"
+        timings_ckpt = run_dir / "audio_timings.json"
+        if wav_path.exists() and wav_path.stat().st_size > 10_000 and timings_ckpt.exists():
+            timings = [tuple(x) for x in json.loads(timings_ckpt.read_text(encoding="utf-8"))]
+            total_audio_sec = _get_video_duration(wav_path)
+            print(f"\n♻️ [Checkpoint] Dùng lại file thu âm sẵn có ({total_audio_sec:.1f}s) -> Bỏ qua TTS.")
+        else:
+            mood_hint = " ".join(str(s.get("visual_mood", "")) for s in sections[:2])
+            wav_path, timings, total_audio_sec = synthesize_broll_narration(
+                sections=sections,
+                run_dir=run_dir,
+                voice_name=voice,
+                speed_rate=speed,
+                music_mood=mood_hint or "cinematic_mystery_suspense",
+            )
+            timings_ckpt.write_text(json.dumps(timings, ensure_ascii=False), encoding="utf-8")
+        stage_timings["audio_sec"] = round(time.time() - t_s2, 2)
 
-    # BƯỚC 3: Tự động tìm & tải B-roll footage (hoặc lấy từ tham số người dùng đưa vào)
+        # Gom từ khóa theo từng section + từ khóa tổng của kịch bản
+        queries = []
+        for s in sections:
+            sq = str(s.get("broll_query_en") or "").strip()
+            if sq and sq not in queries:
+                queries.append(sq)
+        for q in script_data.get("broll_search_queries", []):
+            if q and q.strip() and q.strip() not in queries:
+                queries.append(q.strip())
+
+    # BƯỚC 3: Tự động tìm & tải B-roll footage
+    t_s3 = time.time()
     footage_files = fetch_broll_footage(
         search_queries=queries,
         run_dir=run_dir,
@@ -1327,16 +1711,29 @@ def run_broll_pipeline(
         topic=topic,
         aspect_ratio=aspect_ratio,
     )
+    stage_timings["footage_sec"] = round(time.time() - t_s3, 2)
 
-    # BƯỚC 4: Dựng & Cắt các đoạn B-roll 3-5s ghép liên tiếp phủ kín thời lượng audio
-    merged_video = assemble_broll_video(
-        footage_files=footage_files,
-        total_duration_sec=total_audio_sec,
-        run_dir=run_dir,
-        aspect_ratio=aspect_ratio,
-    )
+    # BƯỚC 4 (Checkpoint: raw_visual_merged.mp4)
+    t_s4 = time.time()
+    merged_ckpt = run_dir / "raw_visual_merged.mp4"
+    if merged_ckpt.exists() and merged_ckpt.stat().st_size > 100_000:
+        print(f"\n♻️ [Checkpoint] Dùng lại video B-Roll đã cắt ghép: {merged_ckpt.name}")
+        merged_video = merged_ckpt
+    else:
+        merged_video = assemble_broll_video(
+            footage_files=footage_files,
+            total_duration_sec=total_audio_sec,
+            run_dir=run_dir,
+            aspect_ratio=aspect_ratio,
+            sections=sections,
+            timings=timings,
+            topic=topic,
+            no_human=True,
+        )
+    stage_timings["assemble_sec"] = round(time.time() - t_s4, 2)
 
     # BƯỚC 5: Mux hoàn thiện video, audio & ép phụ đề TikTok
+    t_s5 = time.time()
     final_video = render_final_master_video(
         video_path=merged_video,
         wav_path=wav_path,
@@ -1346,6 +1743,23 @@ def run_broll_pipeline(
         aspect_ratio=aspect_ratio,
         sub_style=sub_style,
     )
+    stage_timings["render_sec"] = round(time.time() - t_s5, 2)
+
+    source_details = []
+    src_json = run_dir / "footage_sources.json"
+    if src_json.exists():
+        try:
+            source_details = json.loads(src_json.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+
+    cut_stats = {}
+    cut_json = run_dir / "cut_stats.json"
+    if cut_json.exists():
+        try:
+            cut_stats = json.loads(cut_json.read_text(encoding="utf-8"))
+        except Exception:
+            pass
 
     manifest = {
         "topic": topic,
@@ -1358,6 +1772,9 @@ def run_broll_pipeline(
         "final_master_video": str(final_video),
         "audio_path": str(wav_path),
         "footage_sources": [str(f.name) for f in footage_files],
+        "footage_provenance": source_details,
+        "cut_stats": cut_stats,
+        "stage_timings_sec": stage_timings,
         "num_sections": len(sections),
     }
     (run_dir / "broll_manifest.json").write_text(
@@ -1369,6 +1786,7 @@ def run_broll_pipeline(
     print(f"🎬 Video thành phẩm : {final_video.resolve()}")
     print(f"⏱️  Thời lượng thật   : {total_audio_sec:.1f}s ({total_audio_sec/60:.2f} phút)")
     print(f"📹 Footage sử dụng  : {[f.name for f in footage_files]}")
+    print(f"📊 Thời gian stages : {stage_timings}")
     print("=" * 96)
 
     return manifest

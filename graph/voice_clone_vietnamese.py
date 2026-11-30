@@ -32,8 +32,12 @@ MODEL_PATH = BASE_DIR / "models" / "f5tts_vi" / "model_latest.safetensors"
 VOCAB_PATH = BASE_DIR / "models" / "f5tts_vi" / "vocab.txt"
 
 
+def _get_device() -> str:
+    return "cuda" if torch.cuda.is_available() else "cpu"
+
+
 def get_or_load_vietnamese_clone_model():
-    """Tải và lưu trữ model trong bộ nhớ RAM để không phải nạp lại từ ổ cứng."""
+    """Tải và lưu trữ model trong bộ nhớ RAM/VRAM (tự động dùng CUDA nếu có)."""
     global _MODEL, _VOCODER
     if _MODEL is not None and _VOCODER is not None:
         return _MODEL, _VOCODER
@@ -44,7 +48,6 @@ def get_or_load_vietnamese_clone_model():
             "Vui lòng tải file model_latest.safetensors đặt vào thư mục models/f5tts_vi/."
         )
 
-    # Đảm bảo PATH có thư mục chứa Python interpreter hiện tại (tương thích Windows & Linux)
     venv_bin = str(Path(sys.executable).resolve().parent)
     if venv_bin not in os.environ.get("PATH", ""):
         os.environ["PATH"] = f"{venv_bin}{os.pathsep}{os.environ.get('PATH', '')}"
@@ -52,14 +55,16 @@ def get_or_load_vietnamese_clone_model():
     from f5_tts.infer.utils_infer import load_model, load_vocoder
     from f5_tts.model import DiT
 
-    print("🎙️ [Voice Clone Vi] Đang tải mô hình F5-TTS Vietnamese vào RAM...")
-    _VOCODER = load_vocoder(vocoder_name="vocos")
+    device = _get_device()
+    print(f"🎙️ [Voice Clone Vi] Đang tải mô hình F5-TTS Vietnamese ({device.upper()})...")
+    _VOCODER = load_vocoder(vocoder_name="vocos", device=device)
     _MODEL = load_model(
         model_cls=DiT,
         model_cfg=dict(dim=1024, depth=22, heads=16, ff_mult=2, text_dim=512, conv_layers=4),
         ckpt_path=str(MODEL_PATH),
         mel_spec_type="vocos",
         vocab_file=str(VOCAB_PATH),
+        device=device,
     )
     print("✅ [Voice Clone Vi] Nạp mô hình tiếng Việt thành công!")
     return _MODEL, _VOCODER
@@ -72,12 +77,17 @@ def clone_vietnamese_speech(
     ref_text: Optional[str] = None,
     speed: float = 1.0,
     nfe_step: int = 16,
+    draft: bool = False,
 ) -> Path:
     """
     Tạo file audio tiếng Việt nhân bản giọng nói từ audio mẫu.
+    - Tự nhận CUDA nếu có, cache từng câu lặp theo hash (text + ref + speed + nfe_step).
+    - `draft=True` giảm `nfe_step=8` để nghe thử nhanh; bản cuối giữ `nfe_step >= 16`.
     """
     global _REF_AUDIO, _REF_TEXT
+    import hashlib
 
+    eff_nfe = 8 if draft else max(8, int(nfe_step))
     ref_audio_file = Path(ref_audio_path or DEFAULT_REF_AUDIO)
     ref_text_content = ref_text or DEFAULT_REF_TEXT
 
@@ -93,18 +103,18 @@ def clone_vietnamese_speech(
         _REF_AUDIO = processed_audio
         _REF_TEXT = processed_text
 
-    clean_text = text.strip()
-    if not clean_text:
-        clean_text = "..."
+    clean_text = text.strip() or "..."
 
     import re
     import numpy as np
-    from f5_tts.infer.utils_infer import infer_process
 
-    # Tách kịch bản thành các câu đơn tự nhiên theo dấu chấm, hỏi, than
     sentences = [s.strip() for s in re.split(r"(?<=[.?!])\s+", clean_text) if s.strip()]
     if not sentences:
         sentences = [clean_text]
+
+    cache_dir = BASE_DIR / "workspace" / "tts_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    device = _get_device()
 
     segments = []
     final_sample_rate = 24000
@@ -112,16 +122,36 @@ def clone_vietnamese_speech(
     pause = np.zeros(pause_samples, dtype=np.float32)
 
     for idx, sent in enumerate(sentences):
-        audio_segment, sr_out, _ = infer_process(
-            _REF_AUDIO,
-            _REF_TEXT,
-            sent,
-            model,
-            vocoder,
-            mel_spec_type="vocos",
-            nfe_step=nfe_step,
-            speed=speed,
-        )
+        key_raw = f"{sent}|{ref_audio_file.name}|{speed:.3f}|{eff_nfe}"
+        key_hash = hashlib.sha1(key_raw.encode("utf-8")).hexdigest()[:16]
+        cache_wav = cache_dir / f"f5_{key_hash}.wav"
+        audio_segment = None
+        sr_out = final_sample_rate
+
+        if cache_wav.exists() and cache_wav.stat().st_size > 1000:
+            try:
+                audio_segment, sr_out = sf.read(str(cache_wav), dtype="float32")
+            except Exception:
+                audio_segment = None
+
+        if audio_segment is None:
+            audio_segment, sr_out, _ = infer_process(
+                _REF_AUDIO,
+                _REF_TEXT,
+                sent,
+                model,
+                vocoder,
+                mel_spec_type="vocos",
+                nfe_step=eff_nfe,
+                speed=speed,
+                device=device,
+            )
+            if audio_segment is not None and len(audio_segment) > 0:
+                try:
+                    sf.write(str(cache_wav), audio_segment, sr_out)
+                except Exception:
+                    pass
+
         if audio_segment is not None and len(audio_segment) > 0:
             segments.append(audio_segment)
             if idx < len(sentences) - 1:
