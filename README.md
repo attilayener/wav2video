@@ -1,7 +1,10 @@
 <div align="center">
 
+**🌐 Ngôn ngữ / Language:**
+[🇻🇳 Tiếng Việt](README.md) · [🇺🇸 English](README.en.md) · [🇨🇳 简体中文](README.zh.md) · [🇯🇵 日本語](README.ja.md) · [🇰🇷 한국어](README.ko.md)
+
 # 🎬 wav2video
-### The Code-Driven Documentary Film Studio (9:16)
+### The Code-Driven Documentary Film Studio (9:16 & 16:9)
 **Xưởng Phim Tài Liệu & Video B-Roll Điện Ảnh Thuần Code Cho Nhà Sáng Tạo Nội Dung**
 
 <p><b>Biến một chủ đề tự do, file kịch bản khai báo (.json), hoặc cả cuốn sách thành phim tài liệu ngắn 9:16 chuẩn điện ảnh.<br/>
@@ -94,10 +97,9 @@ Hai tác phẩm phim tài liệu hoàn chỉnh được xuất xưởng tự đ�
 </table>
 
 #### 📦 Tệp tin xuất bản độc lập sau mỗi lượt chạy:
-* 🎬 **`final_master.mp4`**: Phim tài liệu 9:16 (1080×1920) hoàn thiện, sẵn sàng đăng TikTok / Shorts / Reels.
-* 🎙️ **`audio_16k_mono.wav`**: Bản thu vocal + BGM hòa âm chuẩn đài truyền hình.
-* 📄 **`subtitles.ass`**: Phụ đề Karaoke chuẩn TikTok Safe-Zone (chữ vàng viền đen, không che nút tương tác).
-* 📋 **`scene_timeline.json`**: Nhật ký mốc thời gian từng giây phục vụ hậu kỳ chuyên sâu trên CapCut / Premiere.
+* 🎬 **`final_master.mp4`** & **`final_master_16x9.mp4`**: Video hoàn thiện bản điện thoại `9:16` và laptop `16:9` (khi chạy `--dual`), tự động nén $\le 20\text{ MB}$ (`--max-mb`).
+* 📄 **`broll_script.json`**: Kịch bản chi tiết theo từng phân đoạn để chỉnh sửa lại nếu cần.
+* 📋 **`post_info.txt`**: Tiêu đề, caption, hook 3s đầu và bộ hashtag gợi ý sẵn sàng copy đăng TikTok / Shorts / Reels.
 
 ---
 
