@@ -45,6 +45,14 @@ Hầu hết các công cụ AI tạo video hiện nay tạo ra những sản ph�
 
 ## 🎥 Phòng Trưng Bày Phim Mẫu (Film Gallery)
 
+<div align="center">
+  <img src="assets/demo/wav2video_launch_demo.gif" width="680" alt="wav2video Dual 9:16 + 16:9 Demo" />
+  <br/>
+  <sub><b>1 Lệnh Duy Nhất → Xuất Song Song Điện Thoại (9:16) + Laptop (16:9) · Tự Nén ≤ 20 MB</b> (<a href="assets/demo/wav2video_launch_demo.mp4">Xem bản MP4 có tiếng</a>)</sub>
+</div>
+
+<br/>
+
 Hai tác phẩm phim tài liệu hoàn chỉnh được xuất xưởng tự động 100% từ pipeline `wav2video`:
 
 <table>

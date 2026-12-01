@@ -35,6 +35,14 @@ Most AI video tools output static slideshows with robotic voices and off-topic s
 
 ## 🎥 Film Gallery
 
+<div align="center">
+  <img src="assets/demo/wav2video_launch_demo.gif" width="680" alt="wav2video Dual 9:16 + 16:9 Demo" />
+  <br/>
+  <sub><b>1 Command → Dual Mobile (9:16) + Laptop (16:9) Output · Auto ≤ 20 MB</b> (<a href="assets/demo/wav2video_launch_demo.mp4">Watch MP4 with audio</a>)</sub>
+</div>
+
+<br/>
+
 <table>
 <tr>
 <td align="center" width="50%" valign="top">
@@ -113,3 +121,4 @@ python app.py
 ## 🤝 License
 
 Distributed under the **MIT License**. See [LICENSE](LICENSE) for details.
+
