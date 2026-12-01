@@ -3,11 +3,11 @@
 .env.local
 .env.*.local
 !.env.example
+app_config.json
 
-# Thư mục đầu ra Video, Audio (giữ lại các file .sqlite và cấu hình trong workspace/)
+# Thư mục đầu ra Video, Audio (giữ lại mẫu kịch bản & voice-preview)
 workspace/*
-!workspace/*.sqlite
-!workspace/*.json
+!workspace/script_sample.json
 !workspace/voice-preview.mp3
 workspace/logs/
 *.log
