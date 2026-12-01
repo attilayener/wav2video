@@ -32,11 +32,13 @@ VOICE_OPTIONS = [
 
 ASPECT_OPTIONS = [
     ("9:16", "9:16 — Dọc (TikTok / YouTube Shorts / Reels)"),
-    ("16:9", "16:9 — Ngang (YouTube)"),
+    ("16:9", "16:9 — Ngang (YouTube / Laptop)"),
+    ("both", "both — Cả 2 (Điện thoại 9:16 + Laptop 16:9)"),
 ]
 
 SUB_OPTIONS = [
     ("none", "none — Không phụ đề (Khung hình sạch 100%)"),
+    ("tiktok_white", "tiktok_white — Phụ đề chữ trắng viền đen (Chuẩn tài liệu)"),
     ("tiktok_yellow", "tiktok_yellow — Phụ đề TikTok chữ vàng viền đen"),
 ]
 
@@ -93,6 +95,7 @@ def load_app_config() -> Dict[str, object]:
         "voice": "vanthanhthu",
         "aspect": "9:16",
         "sub_style": "none",
+        "max_mb": 20.0,
         "footage": "",
         "script_file": "",
     }
@@ -118,6 +121,7 @@ def build_cli_command(cfg: Dict[str, object]) -> List[str]:
     voice = str(cfg.get("voice") or "vanthanhthu").strip()
     aspect = str(cfg.get("aspect") or "9:16").strip()
     sub_style = str(cfg.get("sub_style") or "none").strip()
+    max_mb = str(cfg.get("max_mb", "20.0")).strip()
     footage = str(cfg.get("footage") or "").strip()
     script_file = str(cfg.get("script_file") or "").strip()
 
@@ -134,6 +138,8 @@ def build_cli_command(cfg: Dict[str, object]) -> List[str]:
         aspect,
         "--sub-style",
         sub_style,
+        "--max-mb",
+        max_mb,
     ]
     if footage:
         cmd.extend(["--footage", footage])
@@ -267,7 +273,7 @@ def run_gui_app() -> None:
 
     ttk.Label(opt_frame, text="Thời lượng (phút):").grid(row=0, column=0, sticky="w", padx=(0, 8))
     dur_var = tk.StringVar(value=str(cfg_data.get("duration_mins", 3.0)))
-    ttk.Combobox(opt_frame, textvariable=dur_var, values=["1.0", "2.0", "3.0", "4.0", "5.0"], width=10).grid(
+    ttk.Combobox(opt_frame, textvariable=dur_var, values=["1.0", "2.0", "3.0", "4.0", "5.0", "7.0", "10.0", "15.0"], width=10).grid(
         row=0, column=1, sticky="w", padx=(0, 16)
     )
 
