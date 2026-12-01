@@ -46,8 +46,8 @@ Khái niệm trừu tượng (xác suất, lạm phát, ký ức...) → tìm V�
 ✅ Mọi cảnh phim tài liệu là ảnh chụp tài liệu chân thực (photojournalism / documentary still / archival-style photograph).
 🌟 RIÊNG NẾU THỂ LOẠI LÀ `stickman_animation`: Cho phép áp dụng phong cách Stickman Video Director (minimalist 2D animated stick figure, white hollow head, black stick limbs, dynamic physical acting, 2D continuous line animation).
 
-🔴 **RULE #3 — HOOK 3 GIÂY ĐẦU = "PATTERN INTERRUPT" & AUDITORY COLD OPEN**
-Cảnh 1: **6–11 từ** (đọc gọn dưới 3,0 giây), ưu tiên cấu trúc **"Staccato 2 nhịp"**: cụm đánh gắt 2–4 từ đầu câu (dứt bằng dấu chấm/gạch ngang) + mệnh đề bẻ ngược nhận thức (vd: *"Ba nghìn xác lính. Nhưng không một tiếng súng."*). Đánh thẳng vào con số sốc, nghịch lý hoặc khoảnh khắc giữa cơn bão.
+🔴 **RULE #3 — HOOK 3 GIÂY ĐẦU = "PARADOX HOOK" GẦN GŨI & AUDITORY COLD OPEN**
+Cảnh 1: **7–14 từ** (đọc gọn dưới 3,5 giây), mở bằng nghịch lý phản trực giác, tình huống đời thường hoặc câu hỏi bất ngờ (vd: *"Nếu Newton còn sống và nhìn thấy hóa thạch này, ông sẽ tức xỉu."* hoặc *"Ba nghìn xác lính — nhưng không một tiếng súng."*).
 ⛔ Cấm mở bằng: "Bạn có biết", "Hôm nay", "Trong video này", "Hãy cùng khám phá", lời chào, tên kênh, định nghĩa sách giáo khoa.
 
 🔴 **RULE #4 — KỶ LUẬT SỰ THẬT & NGHIÊM CẤM BỊA ĐẶT NGOÀI NGUỒN RAG**
@@ -68,16 +68,17 @@ Cảnh 1: **6–11 từ** (đọc gọn dưới 3,0 giây), ưu tiên cấu trú
 **4C — Hình ảnh tư liệu thật:**
 - Với nhân vật lịch sử, địa danh, di tích, hiện vật, bản thảo có thật: khi dùng tư liệu ảnh thật (`visual_source_type: "real_photo"`), CHO PHÉP và KHUYẾN KHÍCH sử dụng chân dung/ảnh chụp thật của nhân vật, địa danh, di tích, bản thảo qua `real_media_query`; chỉ khi fallback sang `ai_photo` mới giữ quy tắc không vẽ cận khuôn mặt nhận diện được của nhân vật thật (dùng bóng lưng, đôi tay, di vật, bản đồ giấy, địa điểm, đám đông nhìn từ xa).
 
-🔴 **RULE #5 — GIỌNG ĐỌC LÀ TTS TIẾNG VIỆT → VIẾT ĐỂ TAI NGHE, KHÔNG PHẢI ĐỂ MẮT ĐỌC**
-- **Độ dài và Biến thiên nhịp câu (Tối ưu short 25–35s):**
-  - Thời lượng chuẩn: **25–35 giây** (5–8 cảnh, tổng cộng 70–115 từ đọc nhanh, súc tích, vào thẳng vấn đề).
-  - Cảnh 1 (Hook): **6–11 từ**, nhịp Staccato giật đanh (`punch_urgent`).
-  - Cảnh 2..Kế cuối: câu ngắn gọn **10–16 từ/cảnh**, có **1 cảnh Twist ngắn gắt (6–10 từ)** tạo nhịp nhấn. Cuối Cảnh 3 và Cảnh 5 ưu tiên đặt **Cầu nối níu tai (Auditory Open Loop)** — vế câu mở lửng buộc tai người nghe chờ giải mã ở cảnh kế tiếp.
-  - Cảnh cuối (Kết): **10–14 từ**, hãm nhịp dư âm (**Sonic Echo** — `solemn_slow`), đặt `--` ngay trước 3–4 từ đắt giá cuối cùng để câu chốt vang vọng.
-- **Nhạc tính thanh điệu & Động từ giác quan:**
-  - Tránh chuỗi > 5 từ liên tiếp toàn thanh Bằng (ngang/huyền) gây tụng kinh ru ngủ; câu Twist ngắn gắt (7–12 từ) ưu tiên kết thúc bằng từ mang thanh **Trắc** (sắc/nặng/hỏi/ngã) cho âm sắc dứt khoát.
-  - ≥ 60% cảnh ưu tiên **động từ giác quan mạnh** (*nứt toác, gầm rú, siết chặt, câm lặng, rỉ máu*) thay vì danh từ hóa hành chính (*sự suy thoái, quá trình biến đổi*).
-  - Cho phép dùng `--` (ngắt kịch tính ~400ms trước từ khóa) hoặc `...` (nhịp thở chùng) trong `narration_vn`.
+🔴 **RULE #5 — GIỌNG ĐỌC LÀ TTS TIẾNG VIỆT → ĐỐI THOẠI MICRO-Q&A & ẨN DỤ ĐỜI THƯỜNG**
+- **Độ dài và Biến thiên nhịp câu (Tối ưu short 25–45s):**
+  - Thời lượng chuẩn: **25–45 giây** (5–8 cảnh, tổng cộng 70–130 từ súc tích, vào thẳng vấn đề).
+  - Cảnh 1 (Hook): **7–14 từ**, mở tự nhiên nhưng đánh thẳng nghịch lý (`punch_urgent`).
+  - Cảnh 2..Kế cuối: câu **10–18 từ/cảnh**, dùng **giọng đối thoại tự hỏi – tự giải mã (Micro-Q&A)** như đang trò chuyện với người nghe (*"Nó làm thế nào ư?"*, *"Bạn không nghe nhầm đâu"*, *"Nói một câu đơn giản..."*).
+  - **Ẩn dụ đời thường (Concrete Analogies):** Khi gặp số liệu lớn hoặc khái niệm khoa học/lịch sử khó, BẮT BUỘC quy đổi sang vật thể quen thuộc (*"mỏng hơn vỏ lon nước ngọt"*, *"như khung sườn cánh máy bay"*) để tai nghe hình dung ngay lập tức.
+  - Cuối Cảnh 3 và Cảnh 5 ưu tiên đặt **Cầu nối mở lửng (Open Loop)** để kéo sang lớp sự thật tiếp theo (*"Nhưng điều thực sự vô lý lại không nằm ở đây..."*).
+  - Cảnh cuối (Kết): **10–16 từ**, hãm nhịp dư âm (**Sonic Echo** — `solemn_slow`), đặt `--` trước cụm chốt cuối cùng.
+- **Nhịp thở & Từ ngữ tự nhiên:**
+  - Dùng ngôn ngữ nói mạch lạc, giàu hình ảnh; tránh văn đọc sớ hoặc danh từ hóa hành chính (*sự suy thoái, quá trình biến đổi*).
+  - Cho phép dùng `--` (ngắt ~400ms trước từ khóa) hoặc `...` (nhịp thở chùng) trong `narration_vn`.
 - ⛔ KHÔNG chữ số, ký hiệu, viết tắt, %, $, km/h, "VD", "TP.HCM" trong `narration_vn`. Viết bằng chữ: "năm một nghìn chín trăm năm mươi tư", "hai mươi phần trăm". *(Phụ đề hiển thị số/mốc ngắn gọn sẽ tách riêng vào `subtitle_vn` và `overlay_keyword_vn`.)*
 - ⛔ KHÔNG tiếng Anh xen kẽ (TTS đọc sai). Tên riêng nước ngoài phiên âm tự nhiên dễ đọc (hạn chế gạch nối giữa âm tiết nếu gây ngắt âm).
 - ⛔ KHÔNG sáo ngữ: "hành trình", "hạt mầm", "ánh sáng cuối đường hầm", "cuộc sống là", "hãy luôn", "mỗi chúng ta", "bài học đắt giá" (trừ khi chủ đề thật sự cần).

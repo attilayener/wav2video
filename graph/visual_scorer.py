@@ -16,6 +16,7 @@ Local Visual Feature Scorer (0-token API) cho Tầng 2 (`graph/visual_scorer.py`
 
 from __future__ import annotations
 
+import hashlib
 import os
 import socket
 import subprocess
@@ -26,7 +27,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 from PIL import Image
 
-from config.settings import ENABLE_LOCAL_CLIP, LOCAL_CLIP_MODEL
+from config.settings import ENABLE_LOCAL_CLIP, LOCAL_CLIP_MODEL, WORKSPACE_DIR
 
 _CLIP_BUNDLE: Optional[Tuple[Any, Any, str]] = None
 _CLIP_FAILED_REASON: Optional[str] = None
@@ -313,16 +314,81 @@ def harmonize_scene_continuity(
 class VisualFeatureScorer:
     """Bộ chấm điểm hình ảnh/video local (0-token API) cho Bước 1 & Bước 2 Tầng 2."""
 
-    def __init__(self, use_clip: bool = ENABLE_LOCAL_CLIP):
+    def __init__(self, use_clip: bool = ENABLE_LOCAL_CLIP, cache_dir: Optional[Path] = None):
         self.use_clip = use_clip
         self._non_human_text_feats = None
         self._human_text_feats = None
+        self.cache_dir: Optional[Path] = Path(cache_dir) if cache_dir is not None else None
+        self._text_feat_cache: Dict[str, np.ndarray] = {}
+        self._img_feat_cache: Dict[str, np.ndarray] = {}
+
+    def _cache_file(self, prefix: str, key: str) -> Optional[Path]:
+        if self.cache_dir is None:
+            return None
+        h = hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
+        return self.cache_dir / f"{prefix}_{h}.npy"
+
+    def _get_cached_img_feat(self, frames: List[Image.Image], model, processor, device, cache_key: Optional[str]):
+        import torch
+
+        if cache_key:
+            arr = self._img_feat_cache.get(cache_key)
+            if arr is not None:
+                return torch.from_numpy(arr).to(device)
+            cfile = self._cache_file("img", cache_key)
+            if cfile is not None and cfile.exists():
+                try:
+                    arr = np.load(str(cfile))
+                    self._img_feat_cache[cache_key] = arr
+                    return torch.from_numpy(arr).to(device)
+                except Exception:
+                    pass
+
+        img_feat = _clip_encode_frames(frames, model, processor, device)
+        if cache_key:
+            arr = img_feat.detach().cpu().numpy()
+            self._img_feat_cache[cache_key] = arr
+            cfile = self._cache_file("img", cache_key)
+            if cfile is not None and self.cache_dir is not None:
+                try:
+                    self.cache_dir.mkdir(parents=True, exist_ok=True)
+                    np.save(str(cfile), arr)
+                except Exception:
+                    pass
+        return img_feat
+
+    def _get_cached_text_feat(self, clean_prompt: str, model, processor, device):
+        import torch
+
+        arr = self._text_feat_cache.get(clean_prompt)
+        if arr is not None:
+            return torch.from_numpy(arr).to(device)
+        cfile = self._cache_file("txt", clean_prompt)
+        if cfile is not None and cfile.exists():
+            try:
+                arr = np.load(str(cfile))
+                self._text_feat_cache[clean_prompt] = arr
+                return torch.from_numpy(arr).to(device)
+            except Exception:
+                pass
+
+        txt_feat = _clip_encode_texts([clean_prompt], model, processor, device)
+        arr = txt_feat.detach().cpu().numpy()
+        self._text_feat_cache[clean_prompt] = arr
+        if cfile is not None and self.cache_dir is not None:
+            try:
+                self.cache_dir.mkdir(parents=True, exist_ok=True)
+                np.save(str(cfile), arr)
+            except Exception:
+                pass
+        return txt_feat
 
     def _clip_scores(
         self,
         frames: List[Image.Image],
         prompt_en: str,
-        check_human: bool,
+        check_human: Any,
+        cache_key: Optional[str] = None,
     ) -> Tuple[Optional[float], Optional[bool], Optional[float]]:
         if not self.use_clip or not frames:
             return None, None, None
@@ -333,17 +399,22 @@ class VisualFeatureScorer:
         import torch
 
         model, processor, device = bundle
-        img_feat = _clip_encode_frames(frames, model, processor, device)
+        img_feat = self._get_cached_img_feat(frames, model, processor, device, cache_key)
 
         clip_score: Optional[float] = None
         clean_prompt = (prompt_en or "").strip()
         if clean_prompt:
-            txt_feat = _clip_encode_texts([clean_prompt], model, processor, device)
+            txt_feat = self._get_cached_text_feat(clean_prompt, model, processor, device)
             clip_score = round(float((img_feat @ txt_feat.T).item()), 4)
 
+        do_check_human = (
+            (check_human.strip().upper() == "NO_HUMAN_BROLL")
+            if isinstance(check_human, str)
+            else bool(check_human)
+        )
         human_detected: Optional[bool] = None
         human_prob: Optional[float] = None
-        if check_human:
+        if do_check_human:
             if self._human_text_feats is None:
                 self._human_text_feats = _clip_encode_texts(_HUMAN_PROMPTS, model, processor, device)
                 self._non_human_text_feats = _clip_encode_texts(_NON_HUMAN_PROMPTS, model, processor, device)

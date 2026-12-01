@@ -124,6 +124,330 @@ class TestCoreAlgorithms(unittest.TestCase):
             out = _master_and_mix(voice, sr, sr, Path(td) / "mix.wav", skip_dsp=True)
             self.assertTrue(out.exists())
 
+    def test_checkpoint_input_hash_invalidation(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from graph.broll_director import _compute_pipeline_input_hash, _validate_and_update_checkpoint_meta
+
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = Path(td)
+            ckpt = run_dir / "broll_script.json"
+            ckpt.write_text('{"title": "old"}', encoding="utf-8")
+
+            h1, p1 = _compute_pipeline_input_hash(
+                topic="Chủ đề A", duration_mins=3.0, footage=None, audio=None,
+                voice="clone", speed=1.15, aspect_ratio="9:16", sub_style="none", script_file=None,
+            )
+            self.assertTrue(_validate_and_update_checkpoint_meta(run_dir, h1, p1))
+            self.assertTrue(ckpt.exists())
+
+            # Cùng tham số -> giữ checkpoint
+            self.assertTrue(_validate_and_update_checkpoint_meta(run_dir, h1, p1))
+            self.assertTrue(ckpt.exists())
+
+            # Đổi chủ đề -> tự động xóa checkpoint cũ
+            h2, p2 = _compute_pipeline_input_hash(
+                topic="Chủ đề B", duration_mins=3.0, footage=None, audio=None,
+                voice="clone", speed=1.15, aspect_ratio="9:16", sub_style="none", script_file=None,
+            )
+            self.assertNotEqual(h1, h2)
+            self.assertFalse(_validate_and_update_checkpoint_meta(run_dir, h2, p2))
+            self.assertFalse(ckpt.exists())
+
+    def test_true_sentence_timings_shot_planning(self) -> None:
+        sections = [{"section_index": 1, "narration": "A. B.", "broll_query_en": "ocean"}]
+        timings = [(0.0, 6.0)]
+        sent_timings = [
+            {"section_index": 1, "start": 0.0, "end": 1.5, "text": "A."},
+            {"section_index": 1, "start": 1.5, "end": 6.0, "text": "B."},
+        ]
+        shots = _plan_speech_cadence_shots(sections, timings, 6.0, sentence_timings=sent_timings)
+        self.assertEqual(len(shots), 3)
+        self.assertAlmostEqual(shots[0]["duration"], 1.5, places=2)
+        self.assertAlmostEqual(shots[1]["duration"] + shots[2]["duration"], 4.5, places=2)
+
+    def test_clip_embedding_cache_disk_hit(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        import torch
+        from PIL import Image
+        import graph.visual_scorer as vs
+
+        with tempfile.TemporaryDirectory() as td:
+            scorer = vs.VisualFeatureScorer(use_clip=True, cache_dir=Path(td))
+            fake_img_feat = torch.ones((1, 4), dtype=torch.float32)
+            fake_txt_feat = torch.ones((1, 4), dtype=torch.float32) * 0.25
+            im = Image.new("RGB", (64, 64), (120, 120, 120))
+
+            with patch.object(vs, "_get_clip_bundle", return_value=(object(), object(), "cpu")), \
+                 patch.object(vs, "_clip_encode_frames", return_value=fake_img_feat) as m_img, \
+                 patch.object(vs, "_clip_encode_texts", return_value=fake_txt_feat) as m_txt:
+                s1, _, _ = scorer._clip_scores([im], "mountain aerial", False, cache_key="vid1_2.0")
+                self.assertIsNotNone(s1)
+                self.assertEqual(m_img.call_count, 1)
+                self.assertEqual(m_txt.call_count, 1)
+
+                # Lần 2 từ scorer mới (memory rỗng) phải đọc từ disk cache, không gọi encoder lại
+                scorer2 = vs.VisualFeatureScorer(use_clip=True, cache_dir=Path(td))
+                s2, _, _ = scorer2._clip_scores([im], "mountain aerial", False, cache_key="vid1_2.0")
+                self.assertEqual(s1, s2)
+                self.assertEqual(m_img.call_count, 1)
+                self.assertEqual(m_txt.call_count, 1)
+
+    def test_inspect_cut_quality_synthetic_clips(self) -> None:
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from graph.broll_director import BROLL_QC_CONFIG, _get_ffmpeg_bin, _inspect_cut_quality
+
+        ff = _get_ffmpeg_bin()
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+
+            # 1. Dark clip
+            dark_mp4 = d / "dark.mp4"
+            subprocess.run(
+                [ff, "-y", "-f", "lavfi", "-i", "color=c=black:s=160x160:d=1.2:r=10", "-pix_fmt", "yuv420p", str(dark_mp4)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
+            )
+            self.assertEqual(_inspect_cut_quality(dark_mp4)["reason"], "dark")
+
+            # 2. Static bright clip (no motion)
+            static_mp4 = d / "static.mp4"
+            subprocess.run(
+                [ff, "-y", "-f", "lavfi", "-i", "color=c=#808080:s=160x160:d=1.2:r=10", "-pix_fmt", "yuv420p", str(static_mp4)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
+            )
+            self.assertEqual(_inspect_cut_quality(static_mp4)["reason"], "static")
+
+            # 3. Clean moving textured clip (moving gradient / noise)
+            clean_mp4 = d / "clean.mp4"
+            subprocess.run(
+                [ff, "-y", "-f", "lavfi", "-i", "testsrc2=s=160x160:d=1.5:r=10", "-pix_fmt", "yuv420p", str(clean_mp4)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
+            )
+            res_clean = _inspect_cut_quality(clean_mp4)
+            self.assertTrue(res_clean["usable"], f"Expected clean clip usable, got: {res_clean}")
+
+            # 4. Letterbox clip (black top/bottom bars, bright moving center)
+            lb_mp4 = d / "letterbox.mp4"
+            subprocess.run(
+                [ff, "-y", "-f", "lavfi", "-i",
+                 "testsrc2=s=160x80:d=1.2:r=10,pad=160:160:0:40:black",
+                 "-pix_fmt", "yuv420p", str(lb_mp4)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
+            )
+            self.assertEqual(_inspect_cut_quality(lb_mp4)["reason"], "letterbox")
+
+            # 5. Progressive relaxation config check (borderline soft clip)
+            dim_mp4 = d / "dim.mp4"
+            subprocess.run(
+                [ff, "-y", "-f", "lavfi", "-i",
+                 "testsrc2=s=160x160:d=1.2:r=10,gblur=sigma=1.6",
+                 "-pix_fmt", "yuv420p", str(dim_mp4)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
+            )
+            self.assertEqual(_inspect_cut_quality(dim_mp4)["reason"], "blurry")
+            rel = BROLL_QC_CONFIG["relaxed"]
+            res_rel = _inspect_cut_quality(
+                dim_mp4,
+                min_brightness=float(rel["min_brightness"]),
+                min_laplacian_var=float(rel["min_laplacian_var"]),
+                max_text_density=float(rel["max_text_density"]),
+                max_scene_diff=float(rel["max_scene_diff"]),
+                min_static_diff=float(rel["min_static_diff"]),
+            )
+            self.assertTrue(res_rel["usable"], f"Expected relaxed QC to recover borderline clip, got: {res_rel}")
+
+    def test_fetch_broll_footage_mocked_ytdlp_retry_and_failed_log(self) -> None:
+        import json
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import MagicMock, patch
+        from graph.broll_director import fetch_broll_footage
+
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = Path(td) / "run"
+            run_dir.mkdir(parents=True, exist_ok=True)
+            cache_dir = Path(td) / "footage_cache"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+
+            # Fake yt-dlp: search returns 1 candidate, download fails 3 times
+            def fake_run(cmd, *args, **kwargs):
+                m = MagicMock()
+                if "--flat-playlist" in cmd:
+                    m.returncode = 0
+                    m.stdout = "vid123\tMountain aerial 4k\t45\tNatGeo\tCreative Commons\t\n"
+                    m.stderr = ""
+                else:
+                    m.returncode = 1
+                    m.stdout = ""
+                    m.stderr = "HTTP Error 429: Too Many Requests"
+                return m
+
+            with patch("graph.broll_director.WORKSPACE_DIR", Path(td)), \
+                 patch("graph.broll_director._get_ytdlp_cmd", return_value=["yt-dlp"]), \
+                 patch("graph.broll_director._check_ytdlp_version", return_value=None), \
+                 patch("graph.broll_director._generate_fallback_topic_broll", return_value=[run_dir / "fallback.mp4"]), \
+                 patch("graph.broll_director.time.sleep", return_value=None), \
+                 patch("subprocess.run", side_effect=fake_run):
+                files = fetch_broll_footage(["mountain aerial"], run_dir, topic="mountain")
+                self.assertEqual(len(files), 1)
+
+            fail_log = run_dir / "footage_failed_sources.json"
+            self.assertTrue(fail_log.exists())
+            fails = json.loads(fail_log.read_text(encoding="utf-8"))
+            self.assertEqual(fails[0]["id"], "vid123")
+            self.assertEqual(fails[0]["attempts"], 3)
+            self.assertIn("429", fails[0]["error"])
+
+    def test_generate_broll_script_outline_expand_and_word_guard(self) -> None:
+        from unittest.mock import patch
+        import graph.broll_director as bd
+
+        outline_resp = {
+            "title": "Quetzalcoatlus Bí Ẩn",
+            "broll_search_queries": ["quetzalcoatlus 3d documentary"],
+            "acts": [
+                {"act_index": 1, "act_title": "Hook", "act_goal": "Mở nghịch lý", "num_sections": 2, "target_words": 200},
+                {"act_index": 2, "act_title": "Twist", "act_goal": "Xương rỗng", "num_sections": 2, "target_words": 250},
+                {"act_index": 3, "act_title": "Outro", "act_goal": "Kết", "num_sections": 2, "target_words": 300},
+            ],
+        }
+        # Mỗi hồi chỉ trả 30 từ -> tổng 90 từ (< 85% của 750 từ) -> bắt buộc kích hoạt Word-count Guard
+        short_act = lambda label: {
+            "sections": [
+                {"title": label, "narration_vn": ("từ " * 30).strip(), "visual_mood": "3d", "broll_query_en": "quetzalcoatlus"}
+            ]
+        }
+        guard_resp = {
+            "sections": [
+                {"title": "Mở rộng 1", "narration_vn": ("mở " * 60).strip(), "visual_mood": "3d", "broll_query_en": "quetzalcoatlus flight"},
+                {"title": "Mở rộng 2", "narration_vn": ("rộng " * 60).strip(), "visual_mood": "3d", "broll_query_en": "quetzalcoatlus fossil"},
+            ]
+        }
+        calls = [outline_resp, short_act("Hồi 1"), short_act("Hồi 2"), short_act("Hồi 3"), guard_resp]
+        with patch.object(bd, "call_gemini_thinking_structured", side_effect=calls) as m_llm:
+            res = bd.generate_broll_script("Quetzalcoatlus", duration_mins=5.0, voice="clone")
+            self.assertEqual(m_llm.call_count, 5)
+            self.assertEqual(res["target_word_count"], 800)
+            self.assertEqual(len(res["sections"]), 5)
+            # Word-count Guard phải chèn trước đoạn kết ("Hồi 3")
+            self.assertEqual(res["sections"][-1]["title"], "Hồi 3")
+
+    def test_build_broll_ass_subtitles_16x9_and_sentence_timings(self) -> None:
+        from graph.broll_director import build_broll_ass_subtitles
+
+        ass = build_broll_ass_subtitles(
+            sections=[{"narration_vn": "Fallback text"}],
+            timings=[(0.0, 5.0)],
+            target_w=1920,
+            target_h=1080,
+            title="Test 16:9",
+            sub_style="tiktok_white",
+            sentence_timings=[
+                {"start": 0.2, "end": 1.8, "text": "nó tuyệt đối không thể bay được"},
+                {"start": 2.0, "end": 4.1, "text": "nhưng xương của nó mỏng hơn vỏ lon"},
+            ],
+        )
+        self.assertIn("&H00FFFFFF", ass)
+        self.assertIn(",48,1", ass)  # margin_v = int(1080 * 0.045) = 48
+        self.assertIn("Dialogue: 0,0:00:00.20,0:00:01.80", ass)
+        self.assertIn("nó tuyệt đối không thể bay được", ass)
+
+    def test_dual_aspect_ratio_pipeline_both_outputs(self) -> None:
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        import graph.broll_director as bd
+
+        with tempfile.TemporaryDirectory() as td:
+            run_dir = Path(td) / "dual_run"
+            fake_script = {
+                "title": "Dual Test",
+                "broll_search_queries": ["ocean 4k"],
+                "sections": [{"section_index": 1, "title": "S1", "narration_vn": "Xin chào.", "broll_query_en": "ocean"}],
+            }
+            fake_wav = run_dir / "voiceover_studio.wav"
+            run_dir.mkdir(parents=True, exist_ok=True)
+            fake_wav.write_bytes(b"RIFF" + b"\x00" * 12000)
+
+            assembled_calls = []
+            rendered_calls = []
+
+            def fake_assemble(**kwargs):
+                assembled_calls.append((kwargs["aspect_ratio"], kwargs["merged_filename"], kwargs["cuts_dirname"]))
+                p = run_dir / kwargs["merged_filename"]
+                p.write_bytes(b"\x00" * 1024)
+                return p
+
+            def fake_render(**kwargs):
+                rendered_calls.append((kwargs["aspect_ratio"], kwargs["output_filename"], kwargs["ass_filename"]))
+                p = run_dir / kwargs["output_filename"]
+                p.write_bytes(b"\x00" * 1024)
+                return p
+
+            with patch.object(bd, "generate_broll_script", return_value=fake_script) as m_scr, \
+                 patch.object(bd, "synthesize_broll_narration", return_value=(fake_wav, [(0.0, 2.0)], 2.0)) as m_tts, \
+                 patch.object(bd, "fetch_broll_footage", return_value=[run_dir / "src.mp4"]) as m_ft, \
+                 patch.object(bd, "assemble_broll_video", side_effect=fake_assemble), \
+                 patch.object(bd, "render_final_master_video", side_effect=fake_render):
+                manifest = bd.run_broll_pipeline(
+                    topic="Dual Test",
+                    duration_mins=1.0,
+                    aspect_ratio="both",
+                    sub_style="tiktok_white",
+                    output_dir=str(run_dir),
+                )
+
+            self.assertEqual(m_scr.call_count, 1)
+            self.assertEqual(m_tts.call_count, 1)
+            self.assertEqual(m_ft.call_count, 1)
+            self.assertEqual(assembled_calls, [
+                ("9:16", "raw_visual_merged.mp4", "cuts"),
+                ("16:9", "raw_visual_merged_16x9.mp4", "cuts_16x9"),
+            ])
+            self.assertEqual(rendered_calls, [
+                ("9:16", "final_master.mp4", "subtitles.ass"),
+                ("16:9", "final_master_16x9.mp4", "subtitles_16x9.ass"),
+            ])
+            self.assertIn("9:16", manifest["outputs_by_ratio"])
+            self.assertIn("16:9", manifest["outputs_by_ratio"])
+
+    def test_smart_crop_tracks_offcenter_subject(self) -> None:
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from graph.broll_director import _find_smart_crop_x_ratio, _get_ffmpeg_bin
+
+        ff = _get_ffmpeg_bin()
+        with tempfile.TemporaryDirectory() as td:
+            # Video 16:9 (320x180) nền tối trống bên trái/giữa, chủ thể chuyển động sáng nằm hẳn bên phải (x > 220)
+            src = Path(td) / "right_subject.mp4"
+            subprocess.run(
+                [ff, "-y", "-f", "lavfi", "-i",
+                 "color=c=#181818:s=320x180:d=1.5:r=10,geq=lum='if(gt(X,220)*gt(Y,40)*lt(Y,140),160+60*sin(X/2+T*10),20)'",
+                 "-pix_fmt", "yuv420p", str(src)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
+            )
+            rx = _find_smart_crop_x_ratio(src, 0.0, 1.5, 1080, 1920, scorer=None)
+            self.assertGreaterEqual(rx, 0.75)
+
+    def test_compress_video_to_target_mb_skips_if_already_small(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from graph.broll_director import compress_video_to_target_mb
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "small.mp4"
+            p.write_bytes(b"\x00" * 50_000)
+            out = compress_video_to_target_mb(p, target_mb=20.0)
+            self.assertEqual(out, p)
+            self.assertEqual(p.stat().st_size, 50_000)
+
 
 if __name__ == "__main__":
     unittest.main()

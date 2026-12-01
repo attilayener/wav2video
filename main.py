@@ -73,6 +73,7 @@ def _parse_args(argv) -> Dict[str, Any]:
         "audio": "",  # ĐƯỜNG DẪN FILE AUDIO/VIDEO THAM CHIẾU (DÙNG TRỰC TIẾP GIỌNG ĐỌC CỦA VIDEO MẪU)
         "script_only": False,  # CHỈ XUẤT KỊCH BẢN ĐỂ COPY DÁN VÀO ELEVENLABS / CAPCUT
         "aspect": "9:16",  # 9:16 CHO TIKTOK/SHORTS, 16:9 CHO YOUTUBE
+        "max_mb": 20.0,  # NÉN TỰ ĐỘNG <= 20MB CHO CẢ 9:16 VÀ 16:9 (0 = TẮT)
         "topic": "",
     }
     words = []
@@ -107,6 +108,15 @@ def _parse_args(argv) -> Dict[str, Any]:
             opts["broll"] = True
         elif a in ("--aspect", "--ratio", "--ar"):
             opts["aspect"] = next(it, "9:16").strip()
+        elif a in ("--dual", "--both-ratios"):
+            opts["aspect"] = "both"
+        elif a in ("--max-mb", "--target-mb"):
+            try:
+                opts["max_mb"] = max(0.0, float(next(it, "20")))
+            except ValueError:
+                opts["max_mb"] = 20.0
+        elif a in ("--no-compress",):
+            opts["max_mb"] = 0.0
         elif a in ("--stickman-topics", "--topics", "--historical-topics"):
             opts["stickman_topics"] = True
         elif a in ("--stickman", "-s", "--stickman-history"):
@@ -370,6 +380,7 @@ def main():
             aspect_ratio=opts["aspect"],
             sub_style=opts["sub_style"],
             script_file=opts.get("script_file") or None,
+            max_mb=opts.get("max_mb", 20.0),
         )
         return
 

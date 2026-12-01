@@ -7,6 +7,7 @@ Module Xử lý Giọng đọc Neural VITS Tiếng Việt (`facebook/mms-tts-vie
 3. Trích xuất Acoustic Features (`rms_envelope_per_frame`, `spectral_centroid_hz_per_frame`, `onset_peaks_sec`, `timeline_phases`) ở 30fps.
 """
 
+import json
 import os
 import re
 import warnings
@@ -881,9 +882,33 @@ def synthesize_scene_voiceover(
 
     lead = 0.15
     timings: List[Tuple[float, float]] = []
+    sentence_timings: List[Dict[str, Any]] = []
     sfx_events: List[Tuple[float, str]] = []
     chunks: List[np.ndarray] = []
     working_sr = 24000
+
+    def _append_proportional_sentences(sec_idx: int, txt: str, st: float, dur_s: float) -> None:
+        sents = [s.strip() for s in re.split(r"(?<=[.?!])\s+", txt) if s.strip()]
+        if len(sents) <= 1:
+            sentence_timings.append({
+                "section_index": sec_idx,
+                "start": round(st, 3),
+                "end": round(st + dur_s, 3),
+                "text": txt,
+            })
+            return
+        wcs = [max(1, len(s.split())) for s in sents]
+        tot = float(sum(wcs))
+        cur_s = st
+        for s_txt, wc in zip(sents, wcs):
+            s_d = dur_s * (wc / tot)
+            sentence_timings.append({
+                "section_index": sec_idx,
+                "start": round(cur_s, 3),
+                "end": round(cur_s + s_d, 3),
+                "text": s_txt,
+            })
+            cur_s += s_d
 
     clone_done = False
     if is_clone:
@@ -894,8 +919,14 @@ def synthesize_scene_voiceover(
             for i, text in enumerate(scene_texts):
                 norm_text = normalize_vi_text_for_tts(text)
                 tmp_wav = wav_path.parent / f"_tmp_clone_sec_{i:02d}.wav"
+                sent_rels: List[Dict[str, Any]] = []
                 print(f"🎙️ [Voice Clone Vi] Đang sinh giọng phân đoạn {i+1}/{len(scene_texts)}: \"{norm_text[:40]}...\"")
-                clone_vietnamese_speech(norm_text, tmp_wav, speed=eff_speed)
+                clone_vietnamese_speech(
+                    norm_text,
+                    tmp_wav,
+                    speed=eff_speed,
+                    sentence_timings_out=sent_rels,
+                )
                 sr, audio = wavfile.read(str(tmp_wav))
                 if audio.ndim > 1:
                     audio = audio[:, 0]
@@ -907,6 +938,16 @@ def synthesize_scene_voiceover(
                     audio = signal.resample(audio, int(len(audio) * working_sr / sr)).astype(np.float32)
                 dur = len(audio) / float(working_sr)
                 timings.append((round(cursor, 3), round(cursor + dur, 3)))
+                if sent_rels:
+                    for s_item in sent_rels:
+                        sentence_timings.append({
+                            "section_index": i + 1,
+                            "start": round(cursor + float(s_item["start"]), 3),
+                            "end": round(cursor + float(s_item["end"]), 3),
+                            "text": str(s_item.get("text", "")),
+                        })
+                else:
+                    _append_proportional_sentences(i + 1, norm_text, cursor, dur)
                 if sfx_cues and i < len(sfx_cues):
                     cue = str(sfx_cues[i] or "none").strip().lower()
                     if cue != "none":
@@ -924,6 +965,7 @@ def synthesize_scene_voiceover(
             print(f"⚠️ [Voice Clone Fallback] Lỗi khi sinh giọng clone ({e_clone}) -> Chuyển sang Edge-TTS!")
             use_edge = True
             timings = []
+            sentence_timings = []
             chunks = []
 
     if not clone_done and use_edge:
@@ -947,6 +989,7 @@ def synthesize_scene_voiceover(
 
             dur = len(audio) / float(working_sr)
             timings.append((round(cursor, 3), round(cursor + dur, 3)))
+            _append_proportional_sentences(i + 1, norm_text, cursor, dur)
             if sfx_cues and i < len(sfx_cues):
                 cue = str(sfx_cues[i] or "none").strip().lower()
                 if cue != "none":
@@ -962,11 +1005,14 @@ def synthesize_scene_voiceover(
         chunks = [np.zeros(int(lead * vits_sr), dtype=np.float32)]
         cursor = lead
         timings = []
+        sentence_timings = []
         sfx_events = []
         for i, text in enumerate(scene_texts):
-            audio = _vits_clause_audio(normalize_vi_text_for_tts(text), model, tokenizer, vits_sr, torch)
+            norm_vits = normalize_vi_text_for_tts(text)
+            audio = _vits_clause_audio(norm_vits, model, tokenizer, vits_sr, torch)
             dur = len(audio) / float(vits_sr)
             timings.append((round(cursor, 3), round(cursor + dur, 3)))
+            _append_proportional_sentences(i + 1, norm_vits, cursor, dur)
             if sfx_cues and i < len(sfx_cues):
                 cue = str(sfx_cues[i] or "none").strip().lower()
                 if cue != "none":
@@ -987,6 +1033,14 @@ def synthesize_scene_voiceover(
         engine_name=engine_label,
         skip_dsp=clone_done,
     )
+    try:
+        sent_ckpt = wav_path.parent / "audio_sentence_timings.json"
+        sent_ckpt.write_text(
+            json.dumps(sentence_timings, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
     return wav_path, timings
 
 

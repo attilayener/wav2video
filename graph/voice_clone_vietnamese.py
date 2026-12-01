@@ -6,7 +6,7 @@ Tự động nhân bản chất giọng từ file âm thanh mẫu (ví dụ: wor
 import os
 import sys
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import soundfile as sf
 import torch
 
@@ -78,6 +78,7 @@ def clone_vietnamese_speech(
     speed: float = 1.0,
     nfe_step: int = 16,
     draft: bool = False,
+    sentence_timings_out: Optional[List[Dict[str, Any]]] = None,
 ) -> Path:
     """
     Tạo file audio tiếng Việt nhân bản giọng nói từ audio mẫu.
@@ -120,6 +121,7 @@ def clone_vietnamese_speech(
     final_sample_rate = 24000
     pause_samples = int(0.25 * final_sample_rate)
     pause = np.zeros(pause_samples, dtype=np.float32)
+    cum_sec = 0.0
 
     for idx, sent in enumerate(sentences):
         key_raw = f"{sent}|{ref_audio_file.name}|{speed:.3f}|{eff_nfe}"
@@ -153,9 +155,18 @@ def clone_vietnamese_speech(
                     pass
 
         if audio_segment is not None and len(audio_segment) > 0:
+            seg_dur = len(audio_segment) / float(sr_out)
+            if sentence_timings_out is not None:
+                sentence_timings_out.append({
+                    "start": round(cum_sec, 4),
+                    "end": round(cum_sec + seg_dur, 4),
+                    "text": sent,
+                })
+            cum_sec += seg_dur
             segments.append(audio_segment)
             if idx < len(sentences) - 1:
                 segments.append(pause)
+                cum_sec += len(pause) / float(final_sample_rate)
             final_sample_rate = sr_out
 
     if segments:

@@ -455,10 +455,11 @@ def _finalize_master_video(
             ff, "-y", "-i", merged.name if merged.parent == run_dir else str(merged), "-i", str(wav_path),
             "-vf", vf,
             "-map", "0:v:0", "-map", "1:a:0",
-            "-c:v", "libx264", "-preset", "medium", "-crf", "19", "-tune", "film", "-maxrate", "8M", "-bufsize", "16M",
+            "-c:v", "libx264", "-preset", "medium", "-crf", "24", "-tune", "film", "-maxrate", "3500k", "-bufsize", "7000k",
+            "-movflags", "+faststart",
             "-pix_fmt", "yuv420p", "-r", str(fps),
             "-brand", "mp42",
-            "-c:a", "aac", "-b:a", "192k", "-ar", "44100",
+            "-c:a", "aac", "-b:a", "128k", "-ar", "44100",
             # XÓA SẠCH 100% METADATA (Không chèn tag CapCut giả để tránh bị bot CapCut của ByteDance quét)
             "-map_metadata", "-1",
             "-map_chapters", "-1",
