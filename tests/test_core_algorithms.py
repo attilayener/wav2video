@@ -1,4 +1,7 @@
 import unittest
+from pathlib import Path
+from unittest.mock import patch
+
 import numpy as np
 from PIL import Image
 
@@ -15,7 +18,11 @@ from graph.broll_director import (
     _compute_dhash,
     _hamming_distance,
     _is_title_topic_relevant,
+    _parse_scdet_times,
     _plan_speech_cadence_shots,
+    _shot_indexed_start,
+    _single_shot_intervals,
+    _stride_candidate_start,
 )
 
 
@@ -77,6 +84,45 @@ class TestCoreAlgorithms(unittest.TestCase):
                 "bí mật số pi",
             )
         )
+
+    def test_scdet_metadata_parsing_and_interval_index(self) -> None:
+        metadata = """frame:0    pts:0       pts_time:0
+lavfi.scd.mafd=0.000
+lavfi.scd.score=0.000
+frame:10   pts:20480   pts_time:2
+lavfi.scd.time=2.000000
+frame:27   pts:55296   pts_time:5.4
+lavfi.scd.time=5.400000
+lavfi.scd.time=5.400000
+"""
+        self.assertEqual(_parse_scdet_times(metadata), [2.0, 5.4])
+        with patch("graph.broll_director._scdet_boundaries", return_value=[5.4, 2.0]):
+            intervals = _single_shot_intervals(Path("source.mp4"), 8.0)
+        self.assertEqual(intervals, [(0.0, 2.0), (2.0, 5.4), (5.4, 8.0)])
+
+    def test_no_scdet_boundaries_falls_back_to_stride_sampling(self) -> None:
+        with patch("graph.broll_director._scdet_boundaries", return_value=[]):
+            self.assertEqual(_single_shot_intervals(Path("source.mp4"), 8.0), [])
+        # The legacy offset must stay byte-for-byte available as the fallback.
+        self.assertAlmostEqual(_stride_candidate_start(60.0, 4.0, 2, 1), max(2.0, (13.0 + 11.3) % 55.0))
+
+    def test_shot_indexed_start_stays_inside_unbroken_shots(self) -> None:
+        intervals = [(0.0, 1.0), (2.0, 6.0), (6.0, 12.0)]
+        for shot_index in range(6):
+            for cand_idx in range(3):
+                start = _shot_indexed_start(intervals, 3.0, shot_index, cand_idx)
+                self.assertIsNotNone(start)
+                assert start is not None
+                # The picked window [start, start + 3] must fit inside one of
+                # the long shots with a 0.5s edge margin, never cross a cut.
+                inside = any(
+                    lo + 0.5 <= start and start + 3.0 <= hi - 0.5
+                    for lo, hi in intervals
+                    if hi - lo >= 4.0
+                )
+                self.assertTrue(inside, f"start={start} crossed a scene boundary")
+        self.assertEqual(_shot_indexed_start(intervals, 6.0, 0, 0), None)
+        self.assertEqual(_shot_indexed_start([], 3.0, 0, 0), None)
 
     def test_dhash_deduplication(self) -> None:
         img1 = Image.new("RGB", (64, 64), (120, 120, 120))

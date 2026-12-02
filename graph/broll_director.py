@@ -28,6 +28,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -76,6 +77,128 @@ BROLL_SCRIPT_SCHEMA: Dict[str, Any] = {
 
 def _get_ffmpeg_bin() -> str:
     return imageio_ffmpeg.get_ffmpeg_exe()
+
+
+# --- Single-shot indexing (FFmpeg scdet) -------------------------------------
+# A fixed stride ignores where the edits are, so a "clean" 3-5s candidate often
+# straddles a hard cut and is rejected as `scene_cut_inside`. One cheap scdet
+# pass per source gives us the unbroken [start, end] windows to sample from.
+
+_SCDET_THRESHOLD = 10.0
+_SHOT_INDEX_MIN_SEC = 1.0
+_CUT_EDGE_MARGIN_SEC = 0.5
+_MIN_CUT_START_SEC = 2.0
+_SCDET_TIME_RE = re.compile(r"^lavfi\.scd\.time\s*=\s*([0-9]+(?:\.[0-9]+)?)", re.M)
+
+
+def _parse_scdet_times(metadata: str) -> List[float]:
+    """Parse the scene-change timestamps emitted by `metadata=print`."""
+    times: List[float] = []
+    for match in _SCDET_TIME_RE.finditer(metadata or ""):
+        try:
+            value = float(match.group(1))
+        except (TypeError, ValueError):
+            continue
+        if value > 0.0:
+            times.append(value)
+    return sorted(set(times))
+
+
+def _scdet_boundaries(video_path: Path, threshold: float = _SCDET_THRESHOLD) -> List[float]:
+    """Return scene-change times for one source video, or [] on any failure."""
+    path = Path(video_path)
+    if not path.is_file():
+        return []
+    with tempfile.TemporaryDirectory(prefix="wav2video_scdet_") as tmp:
+        # `metadata=print:file=...` cannot take a Windows path with ':' inside a
+        # filtergraph, so write to a relative name and run from the temp dir.
+        cmd = [
+            _get_ffmpeg_bin(),
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel", "error",
+            "-i", str(path.resolve()),
+            "-vf", f"scdet=threshold={threshold:.2f},metadata=print:file=scdet.txt",
+            "-an", "-sn", "-dn",
+            "-f", "null", "-",
+        ]
+        try:
+            result = subprocess.run(cmd, cwd=tmp, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300)
+            if result.returncode != 0:
+                return []
+            meta_file = Path(tmp) / "scdet.txt"
+            if not meta_file.is_file():
+                return []
+            return _parse_scdet_times(meta_file.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, subprocess.SubprocessError):
+            return []
+
+
+def _single_shot_intervals(
+    video_path: Path,
+    duration_sec: float,
+    threshold: float = _SCDET_THRESHOLD,
+) -> List[Tuple[float, float]]:
+    """Index unbroken [start, end] intervals for a source video.
+
+    Returns an empty list when scdet finds no usable boundaries, which is the
+    signal for callers to fall back to the old stride sampling.
+    """
+    duration = float(duration_sec or 0.0)
+    if duration <= 0.0:
+        return []
+    detected = [t for t in _scdet_boundaries(video_path, threshold) if 0.0 < t < duration]
+    if not detected:
+        # No evidence of edits -> keep the documented stride fallback rather
+        # than pretending the whole file is a verified single shot.
+        return []
+    boundaries = [0.0] + sorted(set(detected)) + [duration]
+    intervals: List[Tuple[float, float]] = []
+    for start, end in zip(boundaries, boundaries[1:]):
+        if end - start >= _SHOT_INDEX_MIN_SEC:
+            intervals.append((start, end))
+    return intervals
+
+
+def _stride_candidate_start(
+    src_duration_sec: float,
+    shot_duration_sec: float,
+    shot_index: int,
+    cand_idx: int,
+    stride: float = 6.5,
+) -> float:
+    """Legacy fixed-offset sampling, kept verbatim as the fallback path."""
+    return max(
+        _MIN_CUT_START_SEC,
+        ((shot_index * stride + cand_idx * 11.3) % max(1.0, (src_duration_sec - shot_duration_sec - 1.0))),
+    )
+
+
+def _shot_indexed_start(
+    intervals: List[Tuple[float, float]],
+    shot_duration_sec: float,
+    shot_index: int,
+    cand_idx: int,
+    *,
+    margin: float = _CUT_EDGE_MARGIN_SEC,
+) -> Optional[float]:
+    """Pick a deterministic start strictly inside one unbroken shot.
+
+    `None` means no indexed shot is long enough; the caller then uses stride
+    sampling instead of guessing a timestamp that may cross a scene cut.
+    """
+    duration = float(shot_duration_sec)
+    usable: List[Tuple[float, float]] = []
+    for lo, hi in intervals or []:
+        earliest = max(float(lo) + margin, _MIN_CUT_START_SEC)
+        latest = float(hi) - duration - margin
+        if latest >= earliest:
+            usable.append((earliest, latest))
+    if not usable:
+        return None
+    lo, hi = usable[(shot_index + cand_idx) % len(usable)]
+    frac = ((shot_index * 0.61803398875 + cand_idx * 0.38196601125) % 1.0)
+    return round(lo + frac * (hi - lo), 2)
 
 
 def _check_ytdlp_version(ytdlp_cmd: List[str]) -> str:
@@ -1544,6 +1667,21 @@ def assemble_broll_video(
         {"path": fp, "duration": _get_video_duration(fp)} for fp in footage_files
     ]
 
+    # One scdet pass per source, before any cutting. Sources with no detected
+    # boundaries get an empty interval list and simply keep the stride fallback.
+    shot_indexes: Dict[Path, List[Tuple[float, float]]] = {}
+    indexed_sources = 0
+    indexed_intervals = 0
+    for src_meta in footage_info:
+        try:
+            intervals = _single_shot_intervals(src_meta["path"], src_meta["duration"])
+        except Exception:
+            intervals = []
+        shot_indexes[src_meta["path"]] = intervals
+        if intervals:
+            indexed_sources += 1
+            indexed_intervals += len(intervals)
+
     sent_timings: Optional[List[Dict[str, Any]]] = None
     sent_ckpt = run_dir / "audio_sentence_timings.json"
     if sent_ckpt.exists():
@@ -1560,6 +1698,7 @@ def assemble_broll_video(
         sentence_timings=sent_timings,
     )
     print(f"\n🎬 [B-Roll Video Assembler] Cắt ghép {len(slots)} cảnh theo nhịp thoại phủ kín {total_duration_sec:.1f}s ({target_w}x{target_h})...")
+    print(f"   ├─ scdet: {indexed_sources}/{len(footage_info)} nguồn có {indexed_intervals} đoạn đơn cảnh (còn lại dùng stride)")
 
     scorer = None
     try:
@@ -1585,7 +1724,7 @@ def assemble_broll_video(
 
         # Sinh tối đa 3 ứng viên từ các video nguồn / vị trí khác nhau để CLIP chọn đoạn khớp nhất
         best_cand: Optional[Dict[str, Any]] = None
-        rejected_cands: List[Tuple[Path, Path, float, str]] = []
+        rejected_cands: List[Tuple[Path, Path, float, str, bool]] = []
         allow_relax = bool(BROLL_QC_CONFIG.get("enable_progressive_relaxation", True))
         strict_cfg = BROLL_QC_CONFIG["strict"]
 
@@ -1593,11 +1732,15 @@ def assemble_broll_video(
             src_meta = footage_info[(shot_index + cand_idx) % len(footage_info)]
             src_path = src_meta["path"]
             src_dur = max(curr_shot_dur + 1.0, src_meta["duration"])
-            stride = 6.5
-            attempt_start = max(
-                2.0,
-                ((shot_index * stride + cand_idx * 11.3) % max(1.0, (src_dur - curr_shot_dur - 1.0))),
+            attempt_start = _shot_indexed_start(
+                shot_indexes.get(src_path, []),
+                curr_shot_dur,
+                shot_index,
+                cand_idx,
             )
+            from_shot_index = attempt_start is not None
+            if attempt_start is None:
+                attempt_start = _stride_candidate_start(src_dur, curr_shot_dur, shot_index, cand_idx)
 
             cand_file = cuts_dir / f"cand_{shot_index:04d}_{cand_idx}.mp4"
             crop_x_ratio = (
@@ -1655,7 +1798,7 @@ def assemble_broll_video(
                 r = str(q.get("reason", "rejected"))
                 rejection_counts[r] = rejection_counts.get(r, 0) + 1
                 if allow_relax:
-                    rejected_cands.append((cand_file, src_path, attempt_start, ckey))
+                    rejected_cands.append((cand_file, src_path, attempt_start, ckey, from_shot_index))
                 else:
                     cand_file.unlink(missing_ok=True)
                 continue
@@ -1670,6 +1813,7 @@ def assemble_broll_video(
                     "dhash": q.get("dhash"),
                     "source": src_path.name,
                     "start_sec": round(attempt_start, 2),
+                    "from_shot_index": from_shot_index,
                 }
             else:
                 cand_file.unlink(missing_ok=True)
@@ -1681,7 +1825,7 @@ def assemble_broll_video(
         # Nếu cả 3 ứng viên đều bị loại ở mức strict và công tắc nới ngưỡng đang bật, thử lại với ngưỡng relaxed
         if best_cand is None and allow_relax and rejected_cands:
             rel_cfg = BROLL_QC_CONFIG["relaxed"]
-            for cand_file, src_path, attempt_start, ckey in rejected_cands:
+            for cand_file, src_path, attempt_start, ckey, cand_from_shot_index in rejected_cands:
                 if not cand_file.exists():
                     continue
                 q_rel = _inspect_cut_quality(
@@ -1711,6 +1855,7 @@ def assemble_broll_video(
                             "source": src_path.name,
                             "start_sec": round(attempt_start, 2),
                             "relaxed": True,
+                            "from_shot_index": cand_from_shot_index,
                         }
                     else:
                         cand_file.unlink(missing_ok=True)
@@ -1719,7 +1864,7 @@ def assemble_broll_video(
             if best_cand is not None:
                 rejection_counts["relaxed_recovered"] = rejection_counts.get("relaxed_recovered", 0) + 1
         else:
-            for cand_file, _, _, _ in rejected_cands:
+            for cand_file, _, _, _, _ in rejected_cands:
                 cand_file.unlink(missing_ok=True)
 
         cut_filename = cuts_dir / f"cut_{shot_index:04d}.mp4"
@@ -1735,12 +1880,21 @@ def assemble_broll_video(
                 "start_sec": best_cand["start_sec"],
                 "duration": curr_shot_dur,
                 "clip_score": round(float(best_cand["score"]), 3),
+                "from_shot_index": bool(best_cand.get("from_shot_index", False)),
             })
             cut_files.append(cut_filename)
         else:
-            # Fallback an toàn nhất nếu cả 3 ứng viên đều bị loại (lấy đoạn giữa video nguồn)
+            # Fallback an toàn nhất nếu cả 3 ứng viên đều bị loại: vẫn ưu tiên một
+            # khoảng đơn cảnh đã index được, nếu không có thì lấy đoạn giữa nguồn.
             src_meta = footage_info[shot_index % len(footage_info)]
-            safe_ss = max(2.0, min(src_meta["duration"] * 0.35, max(2.0, src_meta["duration"] - curr_shot_dur - 1.0)))
+            safe_ss = _shot_indexed_start(
+                shot_indexes.get(src_meta["path"], []),
+                curr_shot_dur,
+                shot_index,
+                0,
+            )
+            if safe_ss is None:
+                safe_ss = max(2.0, min(src_meta["duration"] * 0.35, max(2.0, src_meta["duration"] - curr_shot_dur - 1.0)))
             subprocess.run(
                 [ff, "-y", "-ss", f"{safe_ss:.2f}", "-t", f"{curr_shot_dur:.2f}", "-i", str(src_meta["path"]),
                  "-vf", vf_base, "-c:v", "libx264", "-preset", "veryfast", "-crf", "24", "-an", str(cut_filename)],
