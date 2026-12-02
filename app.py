@@ -95,6 +95,8 @@ def load_app_config() -> Dict[str, object]:
         "voice": "vanthanhthu",
         "aspect": "9:16",
         "sub_style": "none",
+        "sub_font": "",
+        "sub_font_size": 0,
         "max_mb": 20.0,
         "footage": "",
         "script_file": "",
@@ -121,6 +123,11 @@ def build_cli_command(cfg: Dict[str, object]) -> List[str]:
     voice = str(cfg.get("voice") or "vanthanhthu").strip()
     aspect = str(cfg.get("aspect") or "9:16").strip()
     sub_style = str(cfg.get("sub_style") or "none").strip()
+    sub_font = str(cfg.get("sub_font") or "").strip()
+    try:
+        sub_font_size = int(cfg.get("sub_font_size") or 0)
+    except (TypeError, ValueError):
+        sub_font_size = 0
     max_mb = str(cfg.get("max_mb", "20.0")).strip()
     footage = str(cfg.get("footage") or "").strip()
     script_file = str(cfg.get("script_file") or "").strip()
@@ -141,6 +148,10 @@ def build_cli_command(cfg: Dict[str, object]) -> List[str]:
         "--max-mb",
         max_mb,
     ]
+    if sub_font:
+        cmd.extend(["--sub-font", sub_font])
+    if sub_font_size > 0:
+        cmd.extend(["--sub-font-size", str(sub_font_size)])
     if footage:
         cmd.extend(["--footage", footage])
     if script_file:
@@ -190,8 +201,8 @@ def run_gui_app() -> None:
 
     root = tk.Tk()
     root.title("wav2video — Tạo Video Tự Động (Không Cần Code)")
-    root.geometry("820x720")
-    root.minsize(720, 620)
+    root.geometry("820x770")
+    root.minsize(720, 660)
 
     env_data = load_env_dict()
     cfg_data = load_app_config()
@@ -304,16 +315,47 @@ def run_gui_app() -> None:
         row=2, column=1, columnspan=3, sticky="ew", pady=(8, 0)
     )
 
-    ttk.Label(opt_frame, text="Video nền (B-Roll):").grid(row=3, column=0, sticky="w", padx=(0, 8), pady=(8, 0))
+    ttk.Label(opt_frame, text="Font phụ đề (.ttf):").grid(row=3, column=0, sticky="w", padx=(0, 8), pady=(8, 0))
+    sub_font_var = tk.StringVar(value=str(cfg_data.get("sub_font", "")))
+    ttk.Entry(opt_frame, textvariable=sub_font_var).grid(row=3, column=1, columnspan=2, sticky="ew", pady=(8, 0), padx=(0, 6))
+
+    def browse_sub_font() -> None:
+        p = filedialog.askopenfilename(
+            title="Chọn file font phụ đề (.ttf / .otf)",
+            initialdir=str(BASE_DIR),
+            filetypes=[("Font files", "*.ttf *.otf"), ("All files", "*.*")],
+        )
+        if p:
+            sub_font_var.set(p)
+
+    ttk.Button(opt_frame, text="Chọn .ttf...", command=browse_sub_font).grid(row=3, column=3, sticky="w", pady=(8, 0))
+
+    ttk.Label(opt_frame, text="Cỡ chữ phụ đề:").grid(row=4, column=0, sticky="w", padx=(0, 8), pady=(8, 0))
+    try:
+        cur_size = int(cfg_data.get("sub_font_size") or 0)
+    except (TypeError, ValueError):
+        cur_size = 0
+    sub_size_var = tk.StringVar(value="Tự động" if cur_size <= 0 else str(cur_size))
+    ttk.Combobox(
+        opt_frame,
+        textvariable=sub_size_var,
+        values=["Tự động", "32", "48", "64", "72", "92", "110"],
+        width=10,
+    ).grid(row=4, column=1, sticky="w", pady=(8, 0), padx=(0, 16))
+    ttk.Label(opt_frame, text="(để trống = tự tính theo video; nhập tên font thay vì chọn file cũng được)", foreground="#555555").grid(
+        row=4, column=2, columnspan=2, sticky="w", pady=(8, 0)
+    )
+
+    ttk.Label(opt_frame, text="Video nền (B-Roll):").grid(row=5, column=0, sticky="w", padx=(0, 8), pady=(8, 0))
     footage_var = tk.StringVar(value=str(cfg_data.get("footage", "")))
-    ttk.Entry(opt_frame, textvariable=footage_var).grid(row=3, column=1, columnspan=2, sticky="ew", pady=(8, 0), padx=(0, 6))
+    ttk.Entry(opt_frame, textvariable=footage_var).grid(row=5, column=1, columnspan=2, sticky="ew", pady=(8, 0), padx=(0, 6))
 
     def browse_footage() -> None:
         p = filedialog.askdirectory(title="Chọn thư mục chứa video nền (hoặc bỏ trống để tự tải)", initialdir=str(BASE_DIR))
         if p:
             footage_var.set(p)
 
-    ttk.Button(opt_frame, text="Chọn thư mục...", command=browse_footage).grid(row=3, column=3, sticky="w", pady=(8, 0))
+    ttk.Button(opt_frame, text="Chọn thư mục...", command=browse_footage).grid(row=5, column=3, sticky="w", pady=(8, 0))
     opt_frame.columnconfigure(3, weight=1)
 
     # 4. Action Buttons
@@ -333,12 +375,22 @@ def run_gui_app() -> None:
             dur_val = max(0.5, min(30.0, float(dur_var.get().strip())))
         except ValueError:
             dur_val = 3.0
+        size_raw = sub_size_var.get().strip().lower()
+        if size_raw in ("tự động", "auto", ""):
+            size_val = 0
+        else:
+            try:
+                size_val = max(8, min(200, int(float(size_raw))))
+            except ValueError:
+                size_val = 0
         return {
             "topic": topic_text.get("1.0", tk.END).strip(),
             "duration_mins": dur_val,
             "voice": v_code,
             "aspect": a_code,
             "sub_style": s_code,
+            "sub_font": sub_font_var.get().strip(),
+            "sub_font_size": size_val,
             "footage": footage_var.get().strip(),
             "script_file": script_var.get().strip(),
         }

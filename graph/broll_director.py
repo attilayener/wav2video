@@ -1836,6 +1836,108 @@ def assemble_broll_video(
 # =====================================================================
 # 6. TẠO PHỤ ĐỀ ASS CHUẨN TIKTOK & RENDER FINAL MASTER
 # =====================================================================
+DEFAULT_SUBTITLE_FONT_NAME = "Arial"
+MIN_SUBTITLE_FONT_SIZE = 8
+MAX_SUBTITLE_FONT_SIZE = 200
+
+
+def _read_ttf_name_table(font_path: Path) -> Dict[int, str]:
+    """Đọc bảng `name` của file font .ttf/.otf, trả về {name_id: chuỗi}.
+
+    Ưu tiên bản ghi Windows Unicode (platform 3, encoding 1/10), rồi
+    Macintosh (platform 1, encoding 0, Mac Roman), rồi Unicode (platform 0).
+    Chỉ dùng stdlib để không thêm dependency mới.
+    """
+    data = font_path.read_bytes()
+    if len(data) < 12 or data[:4] not in (b"\x00\x01\x00\x00", b"OTTO", b"true", b"typ1"):
+        raise ValueError(f"Không phải file font TrueType/OpenType hợp lệ: {font_path}")
+    num_tables = int.from_bytes(data[4:6], "big")
+    name_offset = name_length = None
+    for i in range(num_tables):
+        rec = 12 + i * 16
+        if rec + 16 > len(data):
+            break
+        if data[rec:rec + 4] == b"name":
+            name_offset = int.from_bytes(data[rec + 8:rec + 12], "big")
+            name_length = int.from_bytes(data[rec + 12:rec + 16], "big")
+            break
+    if name_offset is None or name_offset + name_length > len(data):
+        raise ValueError(f"File font không có bảng 'name' hợp lệ: {font_path}")
+
+    name_table = data[name_offset:name_offset + name_length]
+    if len(name_table) < 6:
+        raise ValueError(f"Bảng 'name' quá ngắn: {font_path}")
+    count = int.from_bytes(name_table[2:4], "big")
+    storage_offset = int.from_bytes(name_table[4:6], "big")
+
+    def _decode(raw: bytes, platform_id: int, encoding_id: int) -> str:
+        if platform_id == 1 and encoding_id == 0:
+            return raw.decode("mac_roman", errors="replace")
+        if platform_id in (0, 3):
+            return raw.decode("utf-16-be", errors="replace")
+        return raw.decode("utf-16-be", errors="replace")
+
+    # (platform, encoding) càng chuẩn thì độ ưu tiên càng cao.
+    def _priority(platform_id: int, encoding_id: int) -> int:
+        if platform_id == 3 and encoding_id in (1, 10):
+            return 0
+        if platform_id == 0:
+            return 1
+        if platform_id == 1 and encoding_id == 0:
+            return 2
+        return 3
+
+    best: Dict[int, Tuple[int, str]] = {}
+    for i in range(count):
+        rec = 6 + i * 12
+        if rec + 12 > len(name_table):
+            break
+        platform_id = int.from_bytes(name_table[rec:rec + 2], "big")
+        encoding_id = int.from_bytes(name_table[rec + 2:rec + 4], "big")
+        name_id = int.from_bytes(name_table[rec + 6:rec + 8], "big")
+        length = int.from_bytes(name_table[rec + 8:rec + 10], "big")
+        offset = int.from_bytes(name_table[rec + 10:rec + 12], "big")
+        start = storage_offset + offset
+        end = start + length
+        if end > len(name_table):
+            continue
+        text = _decode(name_table[start:end], platform_id, encoding_id).strip()
+        if not text:
+            continue
+        prio = _priority(platform_id, encoding_id)
+        if name_id not in best or prio < best[name_id][0]:
+            best[name_id] = (prio, text)
+    return {name_id: text for name_id, (_, text) in best.items()}
+
+
+def font_name_from_ttf(font_path: str) -> str:
+    """Trả về tên family (name ID 1, fallback 16) của file font .ttf/.otf."""
+    path = Path(font_path)
+    if not path.is_file():
+        raise ValueError(f"Không tìm thấy file font: {font_path}")
+    names = _read_ttf_name_table(path)
+    for name_id in (1, 16):  # 1 = Family, 16 = Typographic Family
+        if names.get(name_id):
+            return names[name_id]
+    raise ValueError(f"Không đọc được tên family từ file font: {font_path}")
+
+
+def resolve_subtitle_font_name(font: str) -> str:
+    """Chuẩn hoá lựa chọn font phụ đề thành tên family dùng trong ASS.
+
+    Đường dẫn tới file .ttf/.otf -> tên family đọc từ file; tên family nhập
+    tay (vd "DejaVu Sans") giữ nguyên; chuỗi rỗng -> font mặc định.
+    Dấu phẩy bị loại bỏ vì Style trong ASS phân tách các trường bằng dấu phẩy.
+    """
+    value = (font or "").strip().replace(",", "")
+    if not value:
+        return DEFAULT_SUBTITLE_FONT_NAME
+    p = Path(value)
+    if p.suffix.lower() in (".ttf", ".otf") and p.is_file():
+        return font_name_from_ttf(str(p))
+    return value
+
+
 def build_broll_ass_subtitles(
     sections: List[Dict[str, Any]],
     timings: List[Tuple[float, float]],
@@ -1844,19 +1946,32 @@ def build_broll_ass_subtitles(
     title: str,
     sub_style: str = "tiktok_yellow",
     sentence_timings: Optional[List[Dict[str, Any]]] = None,
+    font_name: str = DEFAULT_SUBTITLE_FONT_NAME,
+    font_size: Optional[int] = None,
 ) -> str:
-    """Tạo file subtitle .ass chuẩn TikTok (hỗ trợ 9:16 Safe Zone & 16:9 sát đáy bám câu thật)."""
+    """Tạo file subtitle .ass chuẩn TikTok (hỗ trợ 9:16 Safe Zone & 16:9 sát đáy bám câu thật).
+
+    `font_name`: tên family (vd "DejaVu Sans") hoặc đường dẫn file .ttf/.otf —
+    đường dẫn được đổi thành tên family để ASS/ffmpeg tìm đúng font.
+    `font_size`: cỡ chữ (px) ghi đè; None = tự tính theo chiều cao video như trước.
+    """
+    font_name = resolve_subtitle_font_name(font_name)
     is_landscape = target_w > target_h
     if is_landscape:
-        font_size = int(target_h * 0.044)  # ~47px cho 1080p ngang
+        auto_font_size = int(target_h * 0.044)  # ~47px cho 1080p ngang
         outline_px = max(2, target_h // 360)
         shadow_px = 1
         margin_v = int(target_h * 0.045)  # Sát đáy 4.5% cho video 16:9
     else:
-        font_size = int(target_h * 0.048)  # ~92px cho 1920h
+        auto_font_size = int(target_h * 0.048)  # ~92px cho 1920h
         outline_px = max(4, target_h // 280)
         shadow_px = 2
         margin_v = int(target_h * 0.22)  # TikTok Safe Zone 9:16
+
+    if font_size is None:
+        font_size = auto_font_size
+    else:
+        font_size = max(MIN_SUBTITLE_FONT_SIZE, min(MAX_SUBTITLE_FONT_SIZE, int(font_size)))
 
     # Màu sắc BGR trong ASS format
     is_white_style = sub_style in ("tiktok_white", "white", "doc_16x9") or (is_landscape and sub_style != "tiktok_yellow")
@@ -1874,7 +1989,7 @@ def build_broll_ass_subtitles(
         "",
         "[V4+ Styles]",
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
-        f"Style: Default,Arial,{font_size},{primary_color},{secondary_color},{outline_color},&H90000000,-1,0,0,0,100,100,0,0,1,{outline_px},{shadow_px},2,60,60,{margin_v},1",
+        f"Style: Default,{font_name},{font_size},{primary_color},{secondary_color},{outline_color},&H90000000,-1,0,0,0,100,100,0,0,1,{outline_px},{shadow_px},2,60,60,{margin_v},1",
         "",
         "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
@@ -2000,6 +2115,8 @@ def render_final_master_video(
     run_dir: Path,
     aspect_ratio: str = "9:16",
     sub_style: str = "none",
+    sub_font_name: str = DEFAULT_SUBTITLE_FONT_NAME,
+    sub_font_size: Optional[int] = None,
     output_filename: str = "final_master.mp4",
     ass_filename: str = "subtitles.ass",
     max_mb: float = 20.0,
@@ -2028,6 +2145,8 @@ def render_final_master_video(
             title=sections[0].get("title", "Video"),
             sub_style=sub_style,
             sentence_timings=sent_timings_sub,
+            font_name=sub_font_name,
+            font_size=sub_font_size,
         )
         ass_path = run_dir / ass_filename
         ass_path.write_text(ass_content, encoding="utf-8")
@@ -2113,6 +2232,8 @@ def _compute_pipeline_input_hash(
     aspect_ratio: str,
     sub_style: str,
     script_file: Optional[str],
+    sub_font_name: str = "",
+    sub_font_size: Optional[int] = None,
 ) -> Tuple[str, Dict[str, Any]]:
     """Tính SHA-1 đầu vào để phát hiện checkpoint cũ không còn khớp tham số."""
     script_sha1 = ""
@@ -2146,6 +2267,8 @@ def _compute_pipeline_input_hash(
         "ref_sig": ref_sig,
         "aspect_ratio": (aspect_ratio or "").strip(),
         "sub_style": (sub_style or "").strip(),
+        "sub_font_name": (sub_font_name or "").strip(),
+        "sub_font_size": int(sub_font_size) if sub_font_size else 0,
         "script_sha1": script_sha1,
     }
     payload = json.dumps(params, sort_keys=True, ensure_ascii=False).encode("utf-8")
@@ -2196,6 +2319,8 @@ def run_broll_pipeline(
     speed: float = 1.15,
     aspect_ratio: str = "9:16",
     sub_style: str = "none",
+    sub_font_name: str = DEFAULT_SUBTITLE_FONT_NAME,
+    sub_font_size: Optional[int] = None,
     output_dir: Optional[str] = None,
     script_file: Optional[str] = None,
     max_mb: float = 20.0,
@@ -2222,6 +2347,8 @@ def run_broll_pipeline(
         speed=speed,
         aspect_ratio=aspect_ratio,
         sub_style=sub_style,
+        sub_font_name=sub_font_name,
+        sub_font_size=sub_font_size,
         script_file=script_file,
     )
     _validate_and_update_checkpoint_meta(run_dir, ckpt_hash, ckpt_params)
@@ -2385,6 +2512,8 @@ def run_broll_pipeline(
             run_dir=run_dir,
             aspect_ratio=ratio_item,
             sub_style=sub_style,
+            sub_font_name=sub_font_name,
+            sub_font_size=sub_font_size,
             output_filename=out_name,
             ass_filename=ass_name,
             max_mb=max_mb,

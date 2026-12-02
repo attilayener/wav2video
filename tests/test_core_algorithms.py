@@ -357,6 +357,188 @@ class TestCoreAlgorithms(unittest.TestCase):
         self.assertIn("Dialogue: 0,0:00:00.20,0:00:01.80", ass)
         self.assertIn("nó tuyệt đối không thể bay được", ass)
 
+    def test_build_broll_ass_subtitles_custom_font_and_size(self) -> None:
+        from graph.broll_director import build_broll_ass_subtitles
+
+        ass = build_broll_ass_subtitles(
+            sections=[{"narration_vn": "Fallback text"}],
+            timings=[(0.0, 5.0)],
+            target_w=1080,
+            target_h=1920,
+            title="Test 9:16",
+            sub_style="tiktok_yellow",
+            sentence_timings=[{"start": 0.2, "end": 1.8, "text": "xin chào thế giới"}],
+            font_name="DejaVu Sans",
+            font_size=64,
+        )
+        self.assertIn("Style: Default,DejaVu Sans,64,", ass)
+        self.assertIn("xin chào thế giới", ass)
+
+    def test_build_broll_ass_subtitles_default_font_and_auto_size(self) -> None:
+        from graph.broll_director import build_broll_ass_subtitles
+
+        ass_916 = build_broll_ass_subtitles(
+            sections=[{"narration_vn": "Fallback text"}],
+            timings=[(0.0, 5.0)],
+            target_w=1080,
+            target_h=1920,
+            title="Test 9:16",
+            sub_style="tiktok_yellow",
+        )
+        self.assertIn("Style: Default,Arial,92,", ass_916)  # int(1920 * 0.048) = 92
+
+        ass_169 = build_broll_ass_subtitles(
+            sections=[{"narration_vn": "Fallback text"}],
+            timings=[(0.0, 5.0)],
+            target_w=1920,
+            target_h=1080,
+            title="Test 16:9",
+            sub_style="tiktok_white",
+        )
+        self.assertIn("Style: Default,Arial,47,", ass_169)  # int(1080 * 0.044) = 47
+
+    def test_build_broll_ass_subtitles_font_size_clamped(self) -> None:
+        from graph.broll_director import build_broll_ass_subtitles
+
+        kwargs = dict(
+            sections=[{"narration_vn": "Fallback text"}],
+            timings=[(0.0, 5.0)],
+            target_w=1080,
+            target_h=1920,
+            title="Clamp",
+            sub_style="tiktok_yellow",
+        )
+        self.assertIn("Style: Default,Arial,200,", build_broll_ass_subtitles(font_size=999, **kwargs))
+        self.assertIn("Style: Default,Arial,8,", build_broll_ass_subtitles(font_size=2, **kwargs))
+
+    def test_font_name_from_ttf_reads_real_dejavu_font(self) -> None:
+        import unittest
+        from pathlib import Path
+
+        from graph.broll_director import font_name_from_ttf
+
+        dejavu = Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
+        if not dejavu.is_file():
+            raise unittest.SkipTest("DejaVuSans.ttf not installed on this machine")
+        self.assertEqual(font_name_from_ttf(str(dejavu)), "DejaVu Sans")
+
+    def test_build_broll_ass_subtitles_accepts_ttf_path(self) -> None:
+        import unittest
+        from pathlib import Path
+
+        from graph.broll_director import build_broll_ass_subtitles
+
+        dejavu = Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
+        if not dejavu.is_file():
+            raise unittest.SkipTest("DejaVuSans.ttf not installed on this machine")
+        ass = build_broll_ass_subtitles(
+            sections=[{"narration_vn": "Fallback text"}],
+            timings=[(0.0, 5.0)],
+            target_w=1080,
+            target_h=1920,
+            title="TTF path",
+            sub_style="tiktok_yellow",
+            font_name=str(dejavu),
+            font_size=64,
+        )
+        self.assertIn("Style: Default,DejaVu Sans,64,", ass)
+
+    def test_font_name_from_ttf_rejects_non_font(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        from graph.broll_director import font_name_from_ttf
+
+        with tempfile.TemporaryDirectory() as td:
+            bad = Path(td) / "not_a_font.ttf"
+            bad.write_text("this is not a font file", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                font_name_from_ttf(str(bad))
+
+    def test_main_parse_args_sub_font_flags(self) -> None:
+        from main import _parse_args
+
+        opts = _parse_args(["--broll", "topic", "--sub-font", "DejaVu Sans", "--sub-font-size", "64"])
+        self.assertEqual(opts["sub_font"], "DejaVu Sans")
+        self.assertEqual(opts["sub_font_size"], 64)
+
+        opts = _parse_args(["--broll", "topic"])
+        self.assertEqual(opts["sub_font"], "")
+        self.assertEqual(opts["sub_font_size"], 0)
+
+        opts = _parse_args(["--broll", "topic", "--sub-font-size", "abc"])
+        self.assertEqual(opts["sub_font_size"], 0)
+
+    def test_app_build_cli_command_sub_font_flags(self) -> None:
+        import app as app_module
+
+        base = {
+            "topic": "Test",
+            "duration_mins": 3.0,
+            "voice": "vanthanhthu",
+            "aspect": "9:16",
+            "sub_style": "tiktok_yellow",
+            "max_mb": 20.0,
+            "footage": "",
+            "script_file": "",
+        }
+        cmd = app_module.build_cli_command({**base, "sub_font": "DejaVu Sans", "sub_font_size": 64})
+        self.assertIn("--sub-font", cmd)
+        self.assertEqual(cmd[cmd.index("--sub-font") + 1], "DejaVu Sans")
+        self.assertIn("--sub-font-size", cmd)
+        self.assertEqual(cmd[cmd.index("--sub-font-size") + 1], "64")
+
+        cmd_default = app_module.build_cli_command({**base, "sub_font": "", "sub_font_size": 0})
+        self.assertNotIn("--sub-font", cmd_default)
+        self.assertNotIn("--sub-font-size", cmd_default)
+
+    def test_app_config_defaults_include_sub_font(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        import app as app_module
+
+        with tempfile.TemporaryDirectory() as td:
+            with patch.object(app_module, "CONFIG_PATH", Path(td) / "no_such_config.json"):
+                cfg = app_module.load_app_config()
+        self.assertEqual(cfg["sub_font"], "")
+        self.assertEqual(cfg["sub_font_size"], 0)
+
+    def test_gui_app_builds_with_font_controls(self) -> None:
+        import sys
+        from unittest.mock import MagicMock
+
+        import app as app_module
+
+        fake_tk = MagicMock()
+        fake_ttk = MagicMock()
+        fake_filedialog = MagicMock()
+        fake_messagebox = MagicMock()
+        fake_scrolledtext = MagicMock()
+        # `from tkinter import ttk` resolves via attribute access on the
+        # parent module, so the submodules must hang off fake_tk too.
+        fake_tk.ttk = fake_ttk
+        fake_tk.filedialog = fake_filedialog
+        fake_tk.messagebox = fake_messagebox
+        fake_tk.scrolledtext = fake_scrolledtext
+        modules = {
+            "tkinter": fake_tk,
+            "tkinter.filedialog": fake_filedialog,
+            "tkinter.messagebox": fake_messagebox,
+            "tkinter.scrolledtext": fake_scrolledtext,
+            "tkinter.ttk": fake_ttk,
+        }
+        with unittest.mock.patch.dict(sys.modules, modules):
+            app_module.run_gui_app()
+
+        self.assertTrue(fake_tk.Tk.called)
+        button_texts = [str(c.kwargs.get("text", "")) for c in fake_ttk.Button.call_args_list]
+        self.assertIn("Chọn .ttf...", button_texts)
+        size_values = [c.kwargs.get("values") for c in fake_ttk.Combobox.call_args_list]
+        self.assertTrue(any(v and "Tự động" in v for v in size_values))
+        self.assertTrue(fake_tk.Tk.return_value.mainloop.called)
+
     def test_dual_aspect_ratio_pipeline_both_outputs(self) -> None:
         import json
         import tempfile

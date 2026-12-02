@@ -58,6 +58,8 @@ def _parse_args(argv) -> Dict[str, Any]:
         "clips_dir": "",
         "sub_mode": "none",
         "sub_style": "none",
+        "sub_font": "",  # TÊN FAMILY HOẶC ĐƯỜNG DẪN FILE .TTF/.OTF (RỖNG = ARIAL MẶC ĐỊNH)
+        "sub_font_size": 0,  # CỠ CHỮ PHỤ ĐỀ (PX); 0 = TỰ TÍNH THEO CHIỀU CAO VIDEO
         "batch": "",
         "list_voices": False,
         "block_sec": 14.0,
@@ -162,6 +164,14 @@ def _parse_args(argv) -> Dict[str, Any]:
             opts["sub_mode"] = next(it, "narration_full").strip().lower()
         elif a in ("--sub-style", "--style-sub", "--caption-style"):
             opts["sub_style"] = next(it, "tiktok_yellow").strip().lower()
+        elif a in ("--sub-font", "--subtitle-font"):
+            opts["sub_font"] = next(it, "").strip()
+        elif a in ("--sub-font-size", "--subtitle-font-size"):
+            raw = next(it, "0").strip()
+            try:
+                opts["sub_font_size"] = max(0, min(200, int(float(raw))))
+            except ValueError:
+                opts["sub_font_size"] = 0
         elif a == "--no-sub":
             opts["sub_mode"] = "none"
         elif a == "--block-sec":
@@ -379,6 +389,8 @@ def main():
             speed=opts["speed"],
             aspect_ratio=opts["aspect"],
             sub_style=opts["sub_style"],
+            sub_font_name=opts.get("sub_font") or "Arial",
+            sub_font_size=opts.get("sub_font_size") or None,
             script_file=opts.get("script_file") or None,
             max_mb=opts.get("max_mb", 20.0),
         )
